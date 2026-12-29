@@ -11,11 +11,18 @@ final class HGImageCache: @unchecked Sendable {
     static let directoryName = "hg-covers"
     /// 磁盘上限 300MB；一张封面 30~80KB，够存几千张
     static let diskLimit: Int64 = 300 << 20
+    /// 单图字节上限（封面 30~80KB，16MB 已极宽裕）：超限流式中止，不整包进内存
+    static let maxBytes = 16 << 20
+    /// 单图像素上限：4096×4096（解码位图约 64MB）；边长上限 8192，防解压炸弹 OOM
+    static let maxPixels: Double = 4096 * 4096
+    static let maxDimension: Double = 8192
 
     let directory: URL
     private let memory = NSCache<NSString, UIImage>()
     private let lock = NSLock()
-    private var inflight: [String: Task<UIImage?, Never>] = [:]
+    private var inflight: [String: (UUID, Task<UIImage?, Never>)] = [:]
+    /// removeAll 代次：清理后迟到的下载不许把文件 / 内存条目写回来
+    private var generation = 0
     private let session: URLSession = {
         let c = URLSessionConfiguration.default
         c.urlCache = nil                       // 自己管磁盘，不再让 URLCache 存第二份
@@ -39,14 +46,33 @@ final class HGImageCache: @unchecked Sendable {
     /// 内存命中（同步，给视图第一帧用，命中就不显示占位）
     func cached(_ url: URL) -> UIImage? { memory.object(forKey: key(url) as NSString) }
 
-    /// 原始字节（给取主色用）：磁盘 → 网络
+    /// 原始字节（给取主色用）：磁盘 → 网络。磁盘命中也要验可解码，坏文件删掉重下，不返回毒化字节
     func data(_ url: URL) async -> Data? {
-        if url.isFileURL { return try? Data(contentsOf: url) }
+        if url.isFileURL { return Self.readCapped(url) }
         let k = key(url)
         let file = directory.appendingPathComponent(k)
-        if let d = try? Data(contentsOf: file) { return d }
+        if let d = Self.readCapped(file) {
+            if Self.validatedImage(d) != nil { return d }
+            try? FileManager.default.removeItem(at: file)   // 毒化条目：删掉，走网络重下
+        }
         _ = await image(url)
+        guard let d = Self.readCapped(file), Self.validatedImage(d) != nil else { return nil }
+        return d
+    }
+
+    /// 读文件前先看大小，超上限不读（防磁盘里躺着的巨型坏文件被整包载入内存）
+    private static func readCapped(_ file: URL) -> Data? {
+        let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard size > 0, size <= maxBytes else { return nil }
         return try? Data(contentsOf: file)
+    }
+
+    /// 字节 → 可用图片：可解码且像素 / 边长在上限内才算数（错误页、截断图、解压炸弹都拒绝）
+    private static func validatedImage(_ bytes: Data) -> UIImage? {
+        guard !bytes.isEmpty, bytes.count <= maxBytes, let img = UIImage(data: bytes) else { return nil }
+        let w = Double(img.size.width * img.scale), h = Double(img.size.height * img.scale)
+        guard w > 0, h > 0, w <= maxDimension, h <= maxDimension, w * h <= maxPixels else { return nil }
+        return img
     }
 
     /// 内存 → 磁盘 → 网络；同一个地址同时只下一次
@@ -54,39 +80,76 @@ final class HGImageCache: @unchecked Sendable {
         let k = key(url)
         if let hit = memory.object(forKey: k as NSString) { return hit }
         lock.lock()
-        if let t = inflight[k] { lock.unlock(); return await t.value }
+        if let t = inflight[k] { lock.unlock(); return await t.1.value }
+        let token = UUID()
+        let gen = generation
         let task = Task.detached(priority: .userInitiated) { [self] () -> UIImage? in
             let file = directory.appendingPathComponent(k)
-            var bytes = url.isFileURL ? try? Data(contentsOf: url) : try? Data(contentsOf: file)   // 离线封面直接读本地
-            if bytes != nil {
+            var bytes = url.isFileURL ? Self.readCapped(url) : Self.readCapped(file)   // 离线封面直接读本地
+            if let cached = bytes, Self.validatedImage(cached) == nil {
+                // 磁盘毒化（200 错误页 / 截断图曾被写盘）：删掉重下，不再永远命中坏图
+                if !url.isFileURL { try? FileManager.default.removeItem(at: file) }
+                bytes = nil
+            }
+            if bytes != nil, !url.isFileURL {
                 // 摸一下修改时间，超限清理时按「最久没用」删
                 try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
-            } else {
-                var req = URLRequest(url: url)
-                req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-                if let (d, resp) = try? await session.data(for: req),
-                   (resp as? HTTPURLResponse)?.statusCode == 200, !d.isEmpty {
+            } else if bytes == nil, !url.isFileURL {
+                if let d = await download(url) {
                     bytes = d
-                    try? d.write(to: file, options: .atomic)
+                    // 写盘前已在 download 里验过可解码 + 上限；清理代次变了就不写回
+                    if lock.withLock({ generation == gen }) { try? d.write(to: file, options: .atomic) }
                 }
             }
-            guard let bytes, let img = UIImage(data: bytes) else { return nil }
+            guard let bytes, let img = Self.validatedImage(bytes) else { return nil }
             // 提前解码，滚动时不卡主线程
             let ready = img.preparingForDisplay() ?? img
-            let cost = Int(ready.size.width * ready.size.height * ready.scale * ready.scale * 4)
-            memory.setObject(ready, forKey: k as NSString, cost: cost)
+            let cost = Int(min(Double(ready.size.width * ready.size.height * ready.scale * ready.scale * 4),
+                               Double(80 << 20)))
+            if lock.withLock({ generation == gen }) {
+                memory.setObject(ready, forKey: k as NSString, cost: cost)
+            }
             return ready
         }
-        inflight[k] = task
+        inflight[k] = (token, task)
         lock.unlock()
         let img = await task.value
-        lock.lock(); inflight[k] = nil; lock.unlock()
+        lock.lock(); if inflight[k]?.0 == token { inflight[k] = nil }; lock.unlock()
         return img
+    }
+
+    /// 流式下载单图：状态须 200、类型须 image/*（缺失 / octet-stream 放行靠解码兜底）、
+    /// Content-Length 与实际字节都受 maxBytes 上限，超限立即中止；验可解码后才返回（供写盘）。
+    private func download(_ url: URL) async -> Data? {
+        var req = URLRequest(url: url)
+        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        guard let (stream, resp) = try? await session.bytes(for: req) else { return nil }
+        let http = resp as? HTTPURLResponse
+        guard http?.statusCode == 200 else { return nil }
+        if let type = http?.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
+           !type.hasPrefix("image/"), !type.hasPrefix("application/octet-stream") { return nil }
+        if resp.expectedContentLength > Int64(Self.maxBytes) { return nil }
+        var d = Data()
+        d.reserveCapacity(min(max(Int(resp.expectedContentLength), 0), Self.maxBytes))
+        do {
+            for try await byte in stream {
+                d.append(byte)
+                if d.count > Self.maxBytes { return nil }   // 超限中止，不继续攒内存
+            }
+        } catch { return nil }
+        guard Self.validatedImage(d) != nil else { return nil }   // 200 错误页到此被拦，不落盘
+        return d
     }
 
     /// 清理：内存 + 磁盘全部
     @discardableResult
     func removeAll() -> Bool {
+        lock.lock()
+        generation += 1                 // 在途下载迟到完成也不许写回
+        let tasks = inflight.values.map { $0.1 }
+        inflight.removeAll()
+        lock.unlock()
+        tasks.forEach { $0.cancel() }
         memory.removeAllObjects()
         let fm = FileManager.default
         let ok = (try? fm.removeItem(at: directory)) != nil || !fm.fileExists(atPath: directory.path)

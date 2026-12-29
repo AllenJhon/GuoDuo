@@ -7,6 +7,10 @@ enum HGCencDecryptor {
     private static let containers: Set<String> = ["moov", "trak", "mdia", "minf", "stbl", "edts", "dinf", "udta", "meta"]
     private static let pruned: Set<String> = ["senc", "saio", "saiz", "sgpd", "sbgp"]
     static let maxBytes = 512 * 1024 * 1024
+    /// 畸形 MP4 防护上限：容器嵌套深度、盒子总数、单表条目数（正常短剧远低于此）
+    private static let maxDepth = 16
+    private static let maxBoxes = 100_000
+    private static let maxEntries = 1_000_000
 
     final class Box {
         let typ: String, off: Int, size: Int, hdr: Int
@@ -32,26 +36,33 @@ enum HGCencDecryptor {
                   let stco = kids.first(where: { $0.typ == "stco" }),
                   let stsc = kids.first(where: { $0.typ == "stsc" }) else { continue }
             let senc = kids.first(where: { $0.typ == "senc" })
+            // 表必须完整落在自己盒子内（不借读相邻盒子），条目数设上限，乘法都在上限校验之后
             let ss = Int(u32(d, stsz.off + 12)), n = Int(u32(d, stsz.off + 16))
-            guard n <= 1_000_000, ss != 0 || stsz.off + 20 + n * 4 <= total else { throw HGError.message("视频采样表无效") }
+            guard stsz.size >= 20, n <= maxEntries,
+                  ss != 0 || 20 + n * 4 <= stsz.size, stsz.off + stsz.size <= total
+            else { throw HGError.message("视频采样表无效") }
             let sizes: [Int] = ss == 0 ? (0..<n).map { Int(u32(d, stsz.off + 20 + $0 * 4)) } : Array(repeating: ss, count: n)
             let nc = Int(u32(d, stco.off + 12))
-            guard nc <= 1_000_000, stco.off + 16 + nc * 4 <= total else { throw HGError.message("视频块表无效") }
+            guard stco.size >= 16, nc <= maxEntries, 16 + nc * 4 <= stco.size, stco.off + stco.size <= total
+            else { throw HGError.message("视频块表无效") }
             let chunkOffs = (0..<nc).map { Int(u32(d, stco.off + 16 + $0 * 4)) }
             let ns = Int(u32(d, stsc.off + 12))
-            guard ns <= 1_000_000, stsc.off + 16 + ns * 12 <= total else { throw HGError.message("视频块映射无效") }
+            guard stsc.size >= 16, ns <= maxEntries, 16 + ns * 12 <= stsc.size, stsc.off + stsc.size <= total
+            else { throw HGError.message("视频块映射无效") }
             let tab = (0..<ns).map { (Int(u32(d, stsc.off + 16 + $0 * 12)), Int(u32(d, stsc.off + 20 + $0 * 12))) }
             var ivs: [Int] = []
             if let senc {
                 let sc = Int(u32(d, senc.off + 12))
-                guard senc.off + 16 + sc * 8 <= total else { throw HGError.message("视频加密格式不受支持") }
+                guard senc.size >= 16, sc <= maxEntries, 16 + sc * 8 <= senc.size, senc.off + senc.size <= total
+                else { throw HGError.message("视频加密格式不受支持") }
                 ivs = (0..<sc).map { senc.off + 16 + $0 * 8 }
             }
             var spc = [Int](repeating: 1, count: nc)
             for (i, entry) in tab.enumerated() {
+                // first_chunk 可伪造到 42 亿：区间先钳到 [0, nc] 再填，绝不空转 billions 次
                 let next = i + 1 < tab.count ? tab[i + 1].0 : nc + 1
-                var ci = entry.0 - 1
-                while ci < next - 1 { if ci >= 0 && ci < nc { spc[ci] = entry.1 }; ci += 1 }
+                let lo = max(entry.0 - 1, 0), hi = min(next - 1, nc)
+                if lo < hi { for ci in lo..<hi { spc[ci] = min(entry.1, maxEntries) } }
             }
             var si = 0
             for ci in 0..<nc {
@@ -59,10 +70,11 @@ enum HGCencDecryptor {
                 for _ in 0..<spc[ci] {
                     if si >= n { break }
                     let sz = sizes[si]
-                    if off >= 0, off + sz <= total, si < ivs.count {
+                    if off >= 0, sz >= 0, sz <= total - off, si < ivs.count {
                         try ctr(&d, off: off, count: sz, key: key, nonceAt: ivs[si])
                     }
-                    off += sz; si += 1
+                    off = off > total ? off : off + min(sz, total)   // 钳住累加，防伪造样本大小溢出
+                    si += 1
                 }
             }
         }
@@ -74,8 +86,12 @@ enum HGCencDecryptor {
         while off < total {
             var size = Int(u32(d, off))
             let typ = fourcc(d, off + 4)
-            if size == 1 { size = Int(u64(d, off + 8)) } else if size == 0 { size = total - off }
-            guard size >= 8, off + size <= total else { throw HGError.message("视频容器长度无效") }
+            if size == 1 {
+                let large = u64(d, off + 8)
+                guard large <= UInt64(Int.max) else { throw HGError.message("视频容器长度无效") }
+                size = Int(large)
+            } else if size == 0 { size = total - off }
+            guard size >= 8, size <= total - off else { throw HGError.message("视频容器长度无效") }
             if typ == "moov" { out.append(contentsOf: newMoov) } else { out.append(contentsOf: d[off..<(off + size)]) }
             off += size
         }
@@ -98,6 +114,8 @@ enum HGCencDecryptor {
     /// 样本表 / IV 的取法与 decrypt() 第 1 步逐行一致，header 与 decrypt() 输出的开头逐字节相同。
     static func streamPlan(head: [UInt8], total: Int, keyHex: String) throws -> StreamPlan {
         guard let key = Data(hex: keyHex), key.count == 16 else { throw HGError.message("视频密钥无效") }
+        guard total > 0, total <= maxBytes, head.count >= 16, head.count <= 32 * 1024 * 1024, head.count <= total
+        else { throw HGError.message("视频大小不受支持") }
         var d = head
         let top = parseBoxes(d, 0, d.count)
         guard let moov = top.first(where: { $0.typ == "moov" }) else { throw HGError.message("文件头里没有 moov") }
@@ -111,25 +129,30 @@ enum HGCencDecryptor {
                   let stsc = kids.first(where: { $0.typ == "stsc" }) else { continue }
             let senc = kids.first(where: { $0.typ == "senc" })
             let ss = Int(u32(d, stsz.off + 12)), n = Int(u32(d, stsz.off + 16))
-            guard n <= 1_000_000, ss != 0 || stsz.off + 20 + n * 4 <= lim else { throw HGError.message("视频采样表无效") }
+            guard stsz.size >= 20, n <= maxEntries,
+                  ss != 0 || 20 + n * 4 <= stsz.size, stsz.off + stsz.size <= lim
+            else { throw HGError.message("视频采样表无效") }
             let sizes: [Int] = ss == 0 ? (0..<n).map { Int(u32(d, stsz.off + 20 + $0 * 4)) } : Array(repeating: ss, count: n)
             let nc = Int(u32(d, stco.off + 12))
-            guard nc <= 1_000_000, stco.off + 16 + nc * 4 <= lim else { throw HGError.message("视频块表无效") }
+            guard stco.size >= 16, nc <= maxEntries, 16 + nc * 4 <= stco.size, stco.off + stco.size <= lim
+            else { throw HGError.message("视频块表无效") }
             let chunkOffs = (0..<nc).map { Int(u32(d, stco.off + 16 + $0 * 4)) }
             let ns = Int(u32(d, stsc.off + 12))
-            guard ns <= 1_000_000, stsc.off + 16 + ns * 12 <= lim else { throw HGError.message("视频块映射无效") }
+            guard stsc.size >= 16, ns <= maxEntries, 16 + ns * 12 <= stsc.size, stsc.off + stsc.size <= lim
+            else { throw HGError.message("视频块映射无效") }
             let tab = (0..<ns).map { (Int(u32(d, stsc.off + 16 + $0 * 12)), Int(u32(d, stsc.off + 20 + $0 * 12))) }
             var ivs: [Int] = []
             if let senc {
                 let sc = Int(u32(d, senc.off + 12))
-                guard senc.off + 16 + sc * 8 <= lim else { throw HGError.message("视频加密格式不受支持") }
+                guard senc.size >= 16, sc <= maxEntries, 16 + sc * 8 <= senc.size, senc.off + senc.size <= lim
+                else { throw HGError.message("视频加密格式不受支持") }
                 ivs = (0..<sc).map { senc.off + 16 + $0 * 8 }
             }
             var spc = [Int](repeating: 1, count: nc)
             for (i, entry) in tab.enumerated() {
                 let next = i + 1 < tab.count ? tab[i + 1].0 : nc + 1
-                var ci = entry.0 - 1
-                while ci < next - 1 { if ci >= 0 && ci < nc { spc[ci] = entry.1 }; ci += 1 }
+                let lo = max(entry.0 - 1, 0), hi = min(next - 1, nc)
+                if lo < hi { for ci in lo..<hi { spc[ci] = min(entry.1, maxEntries) } }
             }
             var si = 0
             for ci in 0..<nc {
@@ -137,10 +160,12 @@ enum HGCencDecryptor {
                 for _ in 0..<spc[ci] {
                     if si >= n { break }
                     let sz = sizes[si]
-                    if off >= 0, off + sz <= total, si < ivs.count, sz > 0 {
+                    if off >= 0, sz > 0, sz <= total - off, si < ivs.count, ivs[si] + 8 <= lim {
+                        guard samples.count < 2 * maxEntries else { throw HGError.message("视频采样表无效") }
                         samples.append(StreamSample(off: off, size: sz, iv: Array(d[ivs[si]..<(ivs[si] + 8)])))
                     }
-                    off += sz; si += 1
+                    off = off > total ? off : off + min(max(sz, 0), total)
+                    si += 1
                 }
             }
         }
@@ -152,10 +177,13 @@ enum HGCencDecryptor {
 
     /// buf = 源文件 [srcStart, srcStart + buf.count) 的原始字节，原地解密其中落在加密样本里的部分。
     static func decrypt(_ buf: inout [UInt8], at srcStart: Int, plan: StreamPlan) throws {
+        guard srcStart >= 0, srcStart <= maxBytes, buf.count <= maxBytes else {
+            throw HGError.message("视频读取位置无效")
+        }
         let end = srcStart + buf.count
         let ss = plan.samples
         var lo = 0, hi = ss.count
-        while lo < hi { let m = (lo + hi) / 2; if ss[m].off + ss[m].size <= srcStart { lo = m + 1 } else { hi = m } }
+        while lo < hi { let m = lo + (hi - lo) / 2; if ss[m].off + ss[m].size <= srcStart { lo = m + 1 } else { hi = m } }
         var i = lo
         while i < ss.count, ss[i].off < end {
             let s = ss[i]
@@ -167,6 +195,8 @@ enum HGCencDecryptor {
 
     /// 从样本内第 skip 字节开始的 AES-CTR：计数器跳到 skip/16，块内再丢掉 skip%16 字节密钥流
     private static func ctrRange(_ d: inout [UInt8], at off: Int, count: Int, key: Data, iv8: [UInt8], skip: Int) throws {
+        guard count > 0, off >= 0, count <= d.count - off, iv8.count >= 8, skip >= 0, skip <= maxBytes
+        else { throw HGError.message("视频样本解密失败") }
         var iv = [UInt8](repeating: 0, count: 16)
         for i in 0..<8 { iv[i] = iv8[i] }
         let block = UInt64(skip / 16)
@@ -203,15 +233,20 @@ enum HGCencDecryptor {
         let tree = prune(moovBox.clone())
         var patches: [Int: [UInt8]] = [:]
         for b in walk([tree]) where b.typ == "stsd" {
+            guard b.size >= 16, b.off + b.size <= d.count else { throw HGError.message("视频描述无效") }
             let content = b.off + 8
             let count = Int(u32(d, content + 4))
+            guard count <= 1024 else { throw HGError.message("视频描述无效") }
             var p = content + 8
             var entries: [[UInt8]] = []
             for _ in 0..<count {
                 let esize = Int(u32(d, p)); let etyp = fourcc(d, p + 4)
-                guard esize >= 8, p + esize <= d.count else { throw HGError.message("视频描述无效") }
+                // 条目必须完整落在 stsd 盒内（旧版只查文件尾，越界切片会 trap）
+                guard esize >= 8, esize <= b.off + b.size - p else { throw HGError.message("视频描述无效") }
                 if etyp == "encv" || etyp == "enca" {
                     let hdrSize = etyp == "encv" ? 78 : 28
+                    // 条目比固定头还短时旧版 d[(p+8)..<(p+8+hdrSize)] 直接越界 trap
+                    guard esize >= 8 + hdrSize else { throw HGError.message("视频描述无效") }
                     let kids = parseBoxes(d, p + 8 + hdrSize, p + esize)
                     var newType = "mp4a"
                     if etyp == "encv" {
@@ -257,10 +292,14 @@ enum HGCencDecryptor {
         // 3. moov 变短后，位于其后的 mdat 前移，修正 stco 绝对偏移
         for b in walk([tree]) where b.typ == "stco" {
             let nc = Int(u32(d, b.off + 12))
+            // nc 可伪造到 42 亿：旧版空转且 put32 可能写出界；先验上限与盒内范围
+            guard b.size >= 16, nc <= maxEntries, 16 + nc * 4 <= b.size, b.off + b.size <= d.count
+            else { throw HGError.message("视频块表无效") }
             for i in 0..<nc {
                 let at = b.off + 16 + i * 4
                 let v = Int(u32(d, at))
-                if v >= moovOff + moovSize { put32(&d, at, UInt32(v - delta)) }
+                let nv = v - delta
+                if v >= moovOff + moovSize, nv >= 0, nv <= Int(UInt32.max) { put32(&d, at, UInt32(nv)) }
             }
         }
         return serialize(tree)
@@ -269,14 +308,29 @@ enum HGCencDecryptor {
     // MARK: - 盒子解析与字节工具
 
     static func parseBoxes(_ d: [UInt8], _ start: Int, _ end: Int) -> [Box] {
+        var budget = maxBoxes
+        return parseBoxes(d, start, end, depth: 0, budget: &budget)
+    }
+
+    /// 深度上限防容器递归爆栈，盒子总数上限防海量小盒子吃内存；largesize 先验不超 Int.max 再转换（防 trap），
+    /// 长度比较一律用减法形式防 off+size 溢出。畸形一律截断返回，绝不崩不卡。
+    private static func parseBoxes(_ d: [UInt8], _ start: Int, _ end: Int, depth: Int, budget: inout Int) -> [Box] {
+        guard start >= 0, end <= d.count, start <= end, depth <= maxDepth else { return [] }
         var boxes: [Box] = []
         var off = start
         while off + 8 <= end {
+            guard budget > 0 else { break }
+            budget -= 1
             var size = Int(u32(d, off)); let typ = fourcc(d, off + 4); var hdr = 8
-            if size == 1 { guard off + 16 <= end else { break }; size = Int(u64(d, off + 8)); hdr = 16 }
-            else if size == 0 { size = end - off }
-            if size < hdr || off + size > end { break }
-            let kids = containers.contains(typ) ? parseBoxes(d, off + hdr, off + size) : nil
+            if size == 1 {
+                guard off + 16 <= end else { break }
+                let large = u64(d, off + 8)
+                guard large <= UInt64(Int.max) else { break }
+                size = Int(large); hdr = 16
+            } else if size == 0 { size = end - off }
+            if size < hdr || size > end - off { break }
+            let kids = containers.contains(typ) && depth < maxDepth
+                ? parseBoxes(d, off + hdr, off + size, depth: depth + 1, budget: &budget) : nil
             boxes.append(Box(typ: typ, off: off, size: size, hdr: hdr, children: kids))
             off += size
         }
@@ -284,13 +338,21 @@ enum HGCencDecryptor {
     }
 
     private static func walk(_ boxes: [Box]) -> [Box] {
+        // 迭代版（后序，与旧递归顺序一致）：深度虽已被 parseBoxes 钳住，仍不靠调用栈
         var out: [Box] = []
-        for b in boxes { out.append(contentsOf: walk(b.children ?? [])); out.append(b) }
+        var stack: [(Box, Bool)] = boxes.reversed().map { ($0, false) }
+        while let (b, expanded) = stack.popLast() {
+            if expanded { out.append(b); continue }
+            stack.append((b, true))
+            for k in (b.children ?? []).reversed() { stack.append((k, false)) }
+        }
         return out
     }
 
     private static func ctr(_ d: inout [UInt8], off: Int, count: Int, key: Data, nonceAt: Int) throws {
-        guard count > 0 else { return }
+        if count == 0 { return }
+        guard count > 0, off >= 0, count <= d.count - off, nonceAt >= 0, nonceAt + 8 <= d.count
+        else { throw HGError.message("视频样本解密失败") }
         var iv = [UInt8](repeating: 0, count: 16)
         for i in 0..<8 { iv[i] = d[nonceAt + i] }
         var ref: CCCryptorRef?
@@ -318,6 +380,7 @@ enum HGCencDecryptor {
         return String(bytes: d[o..<(o + 4)], encoding: .isoLatin1) ?? ""
     }
     static func put32(_ d: inout [UInt8], _ o: Int, _ v: UInt32) {
+        guard o >= 0, o + 4 <= d.count else { return }
         d[o] = UInt8(v >> 24); d[o + 1] = UInt8(v >> 16 & 0xff); d[o + 2] = UInt8(v >> 8 & 0xff); d[o + 3] = UInt8(v & 0xff)
     }
     static func put64(_ d: inout [UInt8], _ o: Int, _ v: UInt64) { put32(&d, o, UInt32(v >> 32)); put32(&d, o + 4, UInt32(v & 0xffffffff)) }
@@ -326,7 +389,7 @@ enum HGCencDecryptor {
 extension Data {
     init?(hex: String) {
         let chars = Array(hex.utf8)
-        guard chars.count % 2 == 0 else { return nil }
+        guard chars.count % 2 == 0, chars.count <= 128 else { return nil }
         var bytes = [UInt8](); bytes.reserveCapacity(chars.count / 2)
         var i = 0
         while i < chars.count {

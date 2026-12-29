@@ -179,11 +179,17 @@ final class HGSideDanmakuView: UIView {
         let text = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         let font = UIFont.systemFont(ofSize: fontSize, weight: .medium)
         let style = NSMutableParagraphStyle(); style.lineBreakMode = .byWordWrapping
-        let str = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: UIColor.white, .paragraphStyle: style])
         let maxW = width - HGSideDanmaku.padX * 2
         let maxH = ceil(font.lineHeight * CGFloat(HGSideDanmaku.maxLines)) + 1
         let opts: NSStringDrawingOptions = [.usesLineFragmentOrigin, .truncatesLastVisibleLine]
-        let r = str.boundingRect(with: CGSize(width: maxW, height: maxH), options: opts, context: nil)
+        let measure = NSAttributedString(string: text, attributes: [.font: font, .paragraphStyle: style])
+        let r = measure.boundingRect(with: CGSize(width: maxW, height: maxH), options: opts, context: nil)
+        // 七彩渐变按文字宽度铺色带（借鉴 DYKiller）；+padX 对齐气泡内文字起点
+        let str = NSAttributedString(string: text, attributes: [
+            .font: font, .paragraphStyle: style,
+            .foregroundColor: DYDanmakuStyle.foregroundColor(width: min(r.width, maxW) + HGSideDanmaku.padX,
+                                                             scale: UIScreen.main.scale),
+        ])
         let size = CGSize(width: ceil(min(r.width, maxW)) + HGSideDanmaku.padX * 2, height: ceil(min(r.height, maxH)) + HGSideDanmaku.padY * 2)
         return UIGraphicsImageRenderer(size: size).image { _ in
             UIColor(red: 0.173, green: 0.173, blue: 0.188, alpha: 0.9).setFill()

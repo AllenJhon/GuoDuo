@@ -3,14 +3,27 @@ import JavaScriptCore
 
 /// 在 JavaScriptCore 里跑上游红果核心（签名 / 设备注册 / 目录 / 搜索 / 取源）。
 /// 所有 JS 调用都串行在 `queue` 上；Native.* 桥与安卓版同名同语义。
-final class HGCore: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class HGCore: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     static let shared = HGCore()
+    /// JS 桥单响应上限：目录 / 搜索 / 取源 JSON 远小于此；超限流式掐断，不整包进内存再 base64 放大
+    private static let maxResponseBytes = 16 << 20
 
     private let queue = DispatchQueue(label: "hg.core.js")
     private var context: JSContext!
     private var callSeq = 0
     private var pending: [Int: CheckedContinuation<Any, Error>] = [:]
     private var tasks: [Int: URLSessionTask] = [:]
+    /// 流式接收中的响应（taskIdentifier → 上下文），delegate 回调线程与 JS queue 并发访问，靠 bufferLock
+    private struct Incoming {
+        let id: Int
+        let url: URL
+        let binary: Bool
+        var response: HTTPURLResponse?
+        var data = Data()
+        var tooLarge = false
+    }
+    private var incoming: [Int: Incoming] = [:]
+    private let bufferLock = NSLock()
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
@@ -56,7 +69,12 @@ final class HGCore: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
             self?.guarded { try HGNativeCrypto.gunzip(b64(data), limit: min(limit, 2 * 1024 * 1024)).base64EncodedString() }
         } as @convention(block) (String, Int) -> String?)
         def("request", { [weak self] (id: Int, raw: String) in self?.request(id: id, raw: raw) } as @convention(block) (Int, String) -> Void)
-        def("cancel", { [weak self] (id: Int) in self?.tasks.removeValue(forKey: id)?.cancel() } as @convention(block) (Int) -> Void)
+        def("cancel", { [weak self] (id: Int) in
+            guard let self else { return }
+            let task = self.tasks.removeValue(forKey: id)
+            if let task { self.bufferLock.withLock { self.incoming[task.taskIdentifier] = nil } }
+            task?.cancel()
+        } as @convention(block) (Int) -> Void)
         def("kvGet", { (k: String) -> String? in HGKeychain.get(k) } as @convention(block) (String) -> String?)
         def("kvSet", { (k: String, v: String) in HGKeychain.set(k, v) } as @convention(block) (String, String) -> Void)
         def("kvDel", { (k: String) in HGKeychain.delete(k) } as @convention(block) (String) -> Void)
@@ -130,31 +148,66 @@ final class HGCore: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
             req.setValue("\(v)", forHTTPHeaderField: k)
         }
         if req.httpMethod == "POST", let body = obj["body"] as? String { req.httpBody = Data(base64Encoded: body) }
-        let task = session.dataTask(with: req) { [weak self] data, response, error in
-            guard let self else { return }
-            self.queue.async {
-                guard self.tasks.removeValue(forKey: id) != nil else { return } // 已取消
-                if let error = error as NSError? {
-                    let timed = error.code == NSURLErrorTimedOut
-                    self.reply(id, ["error": timed ? "网络超时，请重试" : "网络请求失败，请检查网络后重试", "code": timed ? "ETIMEDOUT" : "ERR_NETWORK"])
-                    return
-                }
-                let http = response as? HTTPURLResponse
-                var headers: [String: Any] = [:]
-                if let loc = http?.value(forHTTPHeaderField: "Location") { headers["location"] = loc }
-                // URLSession 把多条 Set-Cookie 合并成一行，按 HTTPCookie 拆开还原成 name=value。
-                if let http, let fields = http.allHeaderFields as? [String: String],
-                   fields.keys.contains(where: { $0.caseInsensitiveCompare("Set-Cookie") == .orderedSame }) {
-                    headers["set-cookie"] = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url).map { "\($0.name)=\($0.value)" }
-                }
-                let status = http?.statusCode ?? 0
-                let payload = (200..<300).contains(status) ? (data ?? Data()) : Data()
-                let body = obj["binary"] as? Bool == true ? payload.base64EncodedString() : String(decoding: payload, as: UTF8.self)
-                self.reply(id, ["status": status, "headers": headers, "data": body])
-            }
+        let task = session.dataTask(with: req)
+        bufferLock.withLock {
+            incoming[task.taskIdentifier] = Incoming(id: id, url: url, binary: obj["binary"] as? Bool == true)
         }
         tasks[id] = task
         task.resume()
+    }
+
+    // 流式接收：Content-Length 或实际字节超上限立即掐断（旧版 completion handler 整包进内存无上限）
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        let over = response.expectedContentLength > Int64(Self.maxResponseBytes)
+        bufferLock.withLock {
+            incoming[dataTask.taskIdentifier]?.response = response as? HTTPURLResponse
+            if over { incoming[dataTask.taskIdentifier]?.tooLarge = true }
+        }
+        completionHandler(over ? .cancel : .allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let over = bufferLock.withLock { () -> Bool in
+            guard var inc = incoming[dataTask.taskIdentifier] else { return true }
+            if inc.data.count + data.count > Self.maxResponseBytes {
+                inc.tooLarge = true; inc.data = Data()
+                incoming[dataTask.taskIdentifier] = inc
+                return true
+            }
+            inc.data.append(data)
+            incoming[dataTask.taskIdentifier] = inc
+            return false
+        }
+        if over { dataTask.cancel() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let inc = bufferLock.withLock({ incoming.removeValue(forKey: task.taskIdentifier) }) else { return }
+        queue.async { [weak self] in
+            guard let self, self.tasks.removeValue(forKey: inc.id) != nil else { return } // 已取消
+            if inc.tooLarge {
+                self.reply(inc.id, ["error": "响应过大", "code": "ERR_NETWORK"])
+                return
+            }
+            if let error = error as NSError? {
+                let timed = error.code == NSURLErrorTimedOut
+                self.reply(inc.id, ["error": timed ? "网络超时，请重试" : "网络请求失败，请检查网络后重试", "code": timed ? "ETIMEDOUT" : "ERR_NETWORK"])
+                return
+            }
+            let http = inc.response
+            var headers: [String: Any] = [:]
+            if let loc = http?.value(forHTTPHeaderField: "Location") { headers["location"] = loc }
+            // URLSession 把多条 Set-Cookie 合并成一行，按 HTTPCookie 拆开还原成 name=value。
+            if let http, let fields = http.allHeaderFields as? [String: String],
+               fields.keys.contains(where: { $0.caseInsensitiveCompare("Set-Cookie") == .orderedSame }) {
+                headers["set-cookie"] = HTTPCookie.cookies(withResponseHeaderFields: fields, for: inc.url).map { "\($0.name)=\($0.value)" }
+            }
+            let status = http?.statusCode ?? 0
+            let payload = (200..<300).contains(status) ? inc.data : Data()
+            let body = inc.binary ? payload.base64EncodedString() : String(decoding: payload, as: UTF8.self)
+            self.reply(inc.id, ["status": status, "headers": headers, "data": body])
+        }
     }
 
     /// 签名绑定最终 URL：一律不自动跟随跳转，交给 JS 判断。
@@ -172,6 +225,9 @@ final class HGCore: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
 
     private func finish(callId: Int, json: String) {
         guard let cont = pending.removeValue(forKey: callId) else { return }
+        guard json.utf8.count <= Self.maxResponseBytes else {
+            cont.resume(throwing: HGError.message("核心返回数据过大")); return
+        }
         guard let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else {
             cont.resume(throwing: HGError.message("核心返回无效数据")); return
         }
