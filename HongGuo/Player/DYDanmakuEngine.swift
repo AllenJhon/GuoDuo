@@ -23,6 +23,43 @@ enum DYDanmakuStyle {
     /// 字号：设置里可选 小 15 / 中 17（默认，抖音大一号）/ 大 20；轨道高 = 字号 + 15
     static let fontKey = "hg.danmaku.font.v1"
     static let opacityKey = "hg.danmaku.opacity.v1"
+    static let colorKey = "hg.danmaku.color.v1"
+
+    /// 弹幕颜色：默认白 + 七彩（红橙黄绿青蓝紫）+ 七彩随机（每条按 id 稳定取一色）
+    enum ColorChoice: Int, CaseIterable, Identifiable {
+        case white = 0, red, orange, yellow, green, cyan, blue, purple, rainbow
+        var id: Int { rawValue }
+        var title: String {
+            switch self {
+            case .white: "默认白"; case .red: "红"; case .orange: "橙"; case .yellow: "黄"
+            case .green: "绿"; case .cyan: "青"; case .blue: "蓝"; case .purple: "紫"
+            case .rainbow: "七彩随机"
+            }
+        }
+        var uiColor: UIColor {
+            switch self {
+            case .white, .rainbow: .white
+            case .red: UIColor(red: 1, green: 0.23, blue: 0.19, alpha: 1)
+            case .orange: UIColor(red: 1, green: 0.58, blue: 0, alpha: 1)
+            case .yellow: UIColor(red: 1, green: 0.84, blue: 0, alpha: 1)
+            case .green: UIColor(red: 0.2, green: 0.84, blue: 0.29, alpha: 1)
+            case .cyan: UIColor(red: 0, green: 0.78, blue: 0.85, alpha: 1)
+            case .blue: UIColor(red: 0.25, green: 0.52, blue: 1, alpha: 1)
+            case .purple: UIColor(red: 0.69, green: 0.32, blue: 0.95, alpha: 1)
+            }
+        }
+        /// 一条弹幕实际用的颜色；七彩随机按 id 哈希稳定选色，同一条不闪色
+        func uiColor(forDanmakuID id: String) -> UIColor {
+            guard self == .rainbow else { return uiColor }
+            let palette: [ColorChoice] = [.red, .orange, .yellow, .green, .cyan, .blue, .purple]
+            var h: UInt64 = 5381
+            for b in id.utf8 { h = h &* 33 &+ UInt64(b) }
+            return palette[Int(h % UInt64(palette.count))].uiColor
+        }
+    }
+    static var colorChoice: ColorChoice {
+        ColorChoice(rawValue: UserDefaults.standard.integer(forKey: colorKey)) ?? .white
+    }
     static let fontSizes: [(title: String, size: Double)] = [("小", 15), ("中", 17), ("大", 20)]
     static let opacities: [(title: String, value: Double)] = [("25%", 0.25), ("50%", 0.5), ("75%", 0.75), ("100%", 1)]
     static var fontSize: CGFloat {
@@ -91,10 +128,17 @@ final class DYDanmakuEngineView: UIView {
     required init?(coder: NSCoder) { fatalError() }
 
     private var renderedFont: CGFloat = 0
+    private var renderedColor: DYDanmakuStyle.ColorChoice = .white
 
     func update(items: [DYDanmaku], clock c: DYDanmakuClock, regionTop: CGFloat, regionHeight: CGFloat,
                 lanes l: Int, density: DYDanmakuPolicy.Density, deduplicate dd: Bool,
-                opacity: Double = 1, fontSize: CGFloat = DYDanmakuStyle.fontSize) {
+                opacity: Double = 1, fontSize: CGFloat = DYDanmakuStyle.fontSize,
+                color: DYDanmakuStyle.ColorChoice = .white) {
+        // 颜色变了：缓存文字图作废重出
+        if renderedColor != color {
+            renderedColor = color
+            images.removeAll(); sizes.removeAll(); restart(at: c.now(Date()))
+        }
         // 字号变了：缓存的文字图全作废，在飞的也清掉重出（位置按新轨道高）
         if renderedFont != fontSize {
             if renderedFont != 0 { images.removeAll(); sizes.removeAll(); restart(at: c.now(Date())) }
@@ -269,7 +313,7 @@ final class DYDanmakuEngineView: UIView {
         shadow.shadowBlurRadius = 1.5
         shadow.shadowOffset = CGSize(width: 0, height: 1)
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: font, .foregroundColor: UIColor.white.withAlphaComponent(0.95), .shadow: shadow,
+            .font: font, .foregroundColor: renderedColor.uiColor(forDanmakuID: d.id).withAlphaComponent(0.95), .shadow: shadow,
         ]
         let text = d.text as NSString
         let size = text.size(withAttributes: attrs)
@@ -306,11 +350,12 @@ struct DYDanmakuLiveSurface: UIViewRepresentable {
     let deduplicate: Bool
     var opacity: Double = 1
     var fontSize: CGFloat = DYDanmakuStyle.fontSize
+    var color: DYDanmakuStyle.ColorChoice = .white
 
     func makeUIView(context: Context) -> DYDanmakuEngineView { DYDanmakuEngineView() }
     func updateUIView(_ v: DYDanmakuEngineView, context: Context) {
         v.update(items: items, clock: clock, regionTop: regionTop, regionHeight: regionHeight,
-                 lanes: lanes, density: density, deduplicate: deduplicate, opacity: opacity, fontSize: fontSize)
+                 lanes: lanes, density: density, deduplicate: deduplicate, opacity: opacity, fontSize: fontSize, color: color)
     }
     static func dismantleUIView(_ v: DYDanmakuEngineView, coordinator: ()) { v.stop() }
 }

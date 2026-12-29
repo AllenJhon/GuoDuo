@@ -217,6 +217,7 @@ struct DYDanmakuLayer: View {
     @AppStorage(DYDanmakuStyle.fontKey) private var font = 17.0
     @AppStorage(DYDanmakuPolicy.linesKey) private var lineLimit = 0
     @AppStorage(DYDanmakuPolicy.placementKey) private var placementRaw = DYDanmakuPolicy.Placement.top.rawValue
+    @AppStorage(DYDanmakuStyle.colorKey) private var colorRaw = DYDanmakuStyle.ColorChoice.white.rawValue
 
     private var renderItems: [DYDanmaku] {
         #if DEBUG
@@ -245,7 +246,8 @@ struct DYDanmakuLayer: View {
             DYDanmakuLiveSurface(items: renderItems, clock: clock, regionTop: block.top,
                                  regionHeight: block.height, lanes: block.lanes,
                                  density: density, deduplicate: deduplicate,
-                                 opacity: opacity, fontSize: CGFloat(font > 0 ? font : 17))
+                                 opacity: opacity, fontSize: CGFloat(font > 0 ? font : 17),
+                                 color: DYDanmakuStyle.ColorChoice(rawValue: colorRaw) ?? .white)
                 .frame(width: g.size.width, height: g.size.height)
         }
         .allowsHitTesting(false)

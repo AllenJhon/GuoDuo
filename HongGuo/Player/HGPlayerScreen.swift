@@ -85,6 +85,7 @@ struct HGPlayerScreen: View {
     @AppStorage(DYDanmakuPolicy.densityKey) private var danmakuDensity = DYDanmakuPolicy.Density.standard.rawValue
     @AppStorage(DYDanmakuStyle.opacityKey) private var danmakuOpacity = 1.0
     @AppStorage(DYDanmakuStyle.fontKey) private var danmakuFont = 17.0
+    @AppStorage(DYDanmakuStyle.colorKey) private var danmakuColor = DYDanmakuStyle.ColorChoice.white.rawValue
     @AppStorage(DYDanmakuPolicy.linesKey) private var danmakuLines = 0
     @AppStorage(DYDanmakuPolicy.placementKey) private var danmakuPlacement = DYDanmakuPolicy.Placement.top.rawValue
     @AppStorage(HGSideDanmaku.key) private var danmakuSide = true
@@ -1313,6 +1314,11 @@ struct HGPlayerScreen: View {
                 optionRow("显示位置", DYDanmakuPolicy.Placement.allCases.count) {
                     ForEach(DYDanmakuPolicy.Placement.allCases) { p in
                         sheetPill(p.title, on: danmakuPlacement == p.rawValue, id: "hg.danmaku.placement.\(p.rawValue)") { danmakuPlacement = p.rawValue }
+                    }
+                }
+                optionRow("弹幕颜色", DYDanmakuStyle.ColorChoice.allCases.count) {
+                    ForEach(DYDanmakuStyle.ColorChoice.allCases) { c in
+                        sheetPill(c.title, on: danmakuColor == c.rawValue, id: "hg.danmaku.color.\(c.rawValue)") { danmakuColor = c.rawValue }
                     }
                 }
                 optionRow("竖屏剧横着看", HGSideDanmaku.options.count) {

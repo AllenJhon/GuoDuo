@@ -66,6 +66,7 @@ struct HGConsolePane: View {
     @AppStorage(DYDanmakuPolicy.densityKey) private var danmakuDensity = DYDanmakuPolicy.Density.standard.rawValue
     @AppStorage(DYDanmakuStyle.opacityKey) private var danmakuOpacity = 1.0
     @AppStorage(DYDanmakuStyle.fontKey) private var danmakuFont = 17.0
+    @AppStorage(DYDanmakuStyle.colorKey) private var danmakuColor = DYDanmakuStyle.ColorChoice.white.rawValue
     @AppStorage(DYDanmakuPolicy.linesKey) private var danmakuLines = 0
     @AppStorage(DYDanmakuPolicy.placementKey) private var danmakuPlacement = DYDanmakuPolicy.Placement.top.rawValue
 
@@ -459,6 +460,11 @@ struct HGConsolePane: View {
                     optionRow("字号") {
                         ForEach(DYDanmakuStyle.fontSizes, id: \.size) { f in
                             choice(f.title, on: abs(danmakuFont - f.size) < 0.1, id: "hg.console.danmaku.font.\(Int(f.size))") { danmakuFont = f.size }
+                        }
+                    }
+                    optionRow("颜色") {
+                        ForEach(DYDanmakuStyle.ColorChoice.allCases) { c in
+                            choice(c.title, on: danmakuColor == c.rawValue, id: "hg.console.danmaku.color.\(c.rawValue)") { danmakuColor = c.rawValue }
                         }
                     }
                     optionRow("显示行数") {

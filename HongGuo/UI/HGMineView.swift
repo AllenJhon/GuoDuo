@@ -1066,6 +1066,7 @@ private struct HGDanmakuSettingsPage: View {
     @AppStorage(DYDanmakuPolicy.linesKey) private var danmakuLines = 0
     @AppStorage(DYDanmakuPolicy.placementKey) private var danmakuPlacement = DYDanmakuPolicy.Placement.top.rawValue
     @AppStorage(HGSideDanmaku.key) private var danmakuSide = true
+    @AppStorage(DYDanmakuStyle.colorKey) private var danmakuColor = DYDanmakuStyle.ColorChoice.white.rawValue
 
     var body: some View {
         List {
@@ -1088,6 +1089,14 @@ private struct HGDanmakuSettingsPage: View {
                     .labelsHidden()
                     .disabled(!danmakuOn)
                     .accessibilityIdentifier("hg.settings.danmakuPlacement")
+                }
+                HGSettingRow(icon: "paintpalette.fill", tint: HGTheme.settingOrange, title: "弹幕颜色") {
+                    Picker("弹幕颜色", selection: $danmakuColor) {
+                        ForEach(DYDanmakuStyle.ColorChoice.allCases) { Text($0.title).tag($0.rawValue) }
+                    }
+                    .labelsHidden()
+                    .disabled(!danmakuOn)
+                    .accessibilityIdentifier("hg.settings.danmakuColor")
                 }
                 HGSettingRow(icon: "rectangle.lefthalf.inset.filled", tint: HGTheme.settingOrange, title: "竖屏剧横着看") {
                     Picker("竖屏剧横着看", selection: $danmakuSide) {
