@@ -705,6 +705,7 @@ struct HGPlayerScreen: View {
                         session.requestPreview(seekPreview)
                     },
                     onSeekEnded: { if seeking { session.seek(to: seekPreview); seeking = false; session.endPreview() } },
+                    edgeEnabled: feed == nil,
                     onEdgeChanged: { if feed == nil { edgeOffset = $0 } },
                     onEdgeEnded: { dx, v, w in
                         // 滑动返回主界面：自动开画中画继续播（开关开且在放时），再关页
@@ -751,7 +752,7 @@ struct HGPlayerScreen: View {
             guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.2)) { tapKey = false }
         }
-        .onChange(of: session.index) { _, _ in tapKey = false }
+        .onChange(of: session.index) { _, _ in tapKey = false; seeking = false }
         // 推荐页：菜单栏不画在这一页里（页会跟着手指滑）——交给推荐页，画在滚动视图外面的固定层（DouDuo DYActiveVideoActionsKey 同款）
         .preference(key: HGFeedChromeKey.self,
                     value: feed != nil && i == session.index ? HGFeedChrome(id: ep.vid, size: size, view: AnyView(chromeLayer(ep)), bare: clean || (minimal && !pausedByUser)) : nil)
