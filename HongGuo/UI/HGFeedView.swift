@@ -86,12 +86,25 @@ final class HGFeedModel {
         guard c != channel else { return }
         channel = c
         UserDefaults.standard.set(c, forKey: "hg.feed.channel")
+        resetStream()
+        start()
+    }
+
+    /// 双击顶部「推荐」刷新推荐流：当前频道不变，剧池 / 推荐流游标 / 存货全部清掉重新拉
+    /// （不是 reshuffle 那种只把没看过的打乱重排）。看过记录保留，刷不出刚看过的同一集；
+    /// 代次 +1，刷新前在备的旧补货回来直接丢，不会把旧流塞回新列表。
+    func refresh() {
+        resetStream()
+        start()
+    }
+
+    private func resetStream() {
         gen += 1
         forYouPool = []; forYouOffset = 0; forYouSession = ""; forYouFails = 0; forYouDown = false
+        personal = false
         pool = []; poolSeen = []; nextPage = [:]; exhausted = []; round = 0; slowSkipped = []
         items = []; consumed = 0; error = nil
         persist()
-        start()
     }
 
     // MARK: 看过的（跨次启动记住，下次不再推荐同一部的同一集）
@@ -501,6 +514,11 @@ struct HGFeedView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        // 双击顶部「推荐」（已在推荐频道时）刷新推荐流；单击切频道逻辑不变，
+                        // 已选中时单击本来就是空操作，双击不会跟切频道打架
+                        .simultaneousGesture(TapGesture(count: 2).onEnded {
+                            if id == "16" && on { refreshFeed() }
+                        })
                         .accessibilityIdentifier("hg.feed.channel.\(name)")
                         .accessibilityAddTraits(on ? .isSelected : [])
                     }
@@ -607,6 +625,14 @@ struct HGFeedView: View {
             .clipped()
             .allowsHitTesting(false)
         }
+    }
+
+    /// 双击顶部「推荐」：停掉当前 / 预热会话，整列推荐流重新拉（同切频道时的收尾）
+    private func refreshFeed() {
+        session?.stop(); session = nil; sessionID = nil
+        warm?.stop(); warm = nil; warmID = nil
+        current = nil
+        model.refresh()
     }
 
     /// 返回首页：右侧栏先缩回标签栏胶囊的位置（0.22 秒），再切标签，胶囊在原处接着出现，不突兀
