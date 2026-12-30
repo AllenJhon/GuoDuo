@@ -22,9 +22,9 @@ stop = pip.split("func pictureInPictureControllerDidStopPictureInPicture", 1)[1]
 check("actionAtItemEnd = .pause" in stop, "小窗关掉：恢复集尾暂停")
 adopt = ep.split("private func adoptIntoCurrent(_ s: Slot) {", 1)[1][:300]
 check("if !(pip.active || pip.starting) { player.pause() }" in adopt, "小窗中切集（预备好的）不先暂停")
-check(ep.count("if !(pip.active || pip.starting) { player.pause() }") >= 2, "小窗中切集（现装片源）不先暂停")
+check("let inPiP = pip.active || pip.starting || pip.detached" in ep and "if !inPiP { player.pause()" in ep, "小窗中切集（现装片源）不先暂停不拆item")
 end = ep.split(".AVPlayerItemDidPlayToEndTime", 1)[1][:900]
-check("if self.pip.active || self.pip.starting { self.player.pause() }" in end, "整季放完在小窗里自己停")
+check("没有下一集：正常停止" in end and "self.player.pause()" in end, "整季放完在小窗里自己停")
 
 more = screen.split('id: "hg.more.rotate"', 1)[0][-500:]
 check("isDuoHardware" not in more, "Duo 上也显示横屏 / 竖屏按钮")

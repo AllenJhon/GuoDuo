@@ -981,6 +981,7 @@ private struct HGPlaybackSettingsPage: View {
     @AppStorage("hg.fillWidth") private var fillWidth = true
     @AppStorage(DYVideoAmbient.key) private var ambientLevel = DYVideoAmbient.defaultLevel
     @AppStorage("hg.bgPlay.v2") private var bgPlay = false
+    @AppStorage(HGAutoNextEpisode.key) private var autoNextEpisode = true
     @AppStorage(HGNowPlaying.key) private var nowPlayingCard = true
     @AppStorage(HGImmersive.autoKey) private var autoImmersive = true
     @AppStorage(HGCameraCutout.key) private var cameraRing = true
@@ -1017,6 +1018,11 @@ private struct HGPlaybackSettingsPage: View {
                 }
                 HGSettingRow(icon: "headphones", tint: HGTheme.settingOrange, title: "听书模式", subtitle: "退出 App 后继续播放声音") {
                     Toggle("听书模式", isOn: $bgPlay).labelsHidden().tint(HGTheme.toggleOn)
+                }
+                HGSettingRow(icon: "forward.end.fill", tint: HGTheme.settingOrange, title: "自动播放下一集",
+                             subtitle: "所有页面生效，本集播完自动下一集，画中画不消失") {
+                    Toggle("自动播放下一集", isOn: $autoNextEpisode).labelsHidden().tint(HGTheme.toggleOn)
+                        .accessibilityIdentifier("hg.settings.autoNextEpisode")
                 }
                 HGSettingRow(icon: "bell.badge.fill", tint: HGTheme.settingOrange, title: "锁屏播放卡片",
                              subtitle: "关闭后灵动岛、锁屏、通知中心不再显示正在播放，耳机按键也不控制播放") {

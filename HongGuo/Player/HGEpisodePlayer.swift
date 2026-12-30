@@ -15,6 +15,16 @@ struct HGPlayerRequest: Identifiable {
     var fromShelf = false
 }
 
+/// 自动播放下一集（设置 → 播放与沉浸，默认开）：所有页面生效，含推荐页与画中画。
+/// 同一会话内切下一集，播放器/画面层不变，小窗不消失
+enum HGAutoNextEpisode {
+    static let key = "hg.autoNextEpisode.v1"
+    static var enabled: Bool {
+        UserDefaults.standard.object(forKey: key) == nil
+            || UserDefaults.standard.bool(forKey: key)
+    }
+}
+
 /// 专辑架盒面 ↔ 播放页共用的一台播放器
 struct HGPlayerHandoff {
     let vid: String
@@ -539,13 +549,23 @@ final class HGPlaybackSession {
 
     func go(to i: Int) {
         guard episodes.indices.contains(i), i != index else { return }
+        if !autoAdvanceArmed { autoAdvancePending = false }   // 手动选集不继承片尾自动跳集
         claimRemoteCommands()   // 用户在这个会话里选集 = 它是当前会话
         save(force: true)
         lockedBoost = false
         sleepHold = false
         load(i, at: 0)
     }
-    func next() { if hasNext { go(to: index + 1) } }
+    /// 片尾自动切集进行中：下一集锁定/取源失败时继续往后找可播的，不把小窗掐掉
+    private var autoAdvancePending = false
+    private var autoAdvanceArmed = false
+    func next(auto: Bool = false) {
+        guard hasNext else { return }
+        autoAdvancePending = auto
+        autoAdvanceArmed = auto
+        go(to: index + 1)
+        autoAdvanceArmed = false
+    }
     func previous() { if index > 0 { go(to: index - 1) } }
 
     /// 定时关闭触发后按住不放：片源加载完也不自动起播；用户自己点播放 / 换集才解除
@@ -803,13 +823,16 @@ final class HGPlaybackSession {
                 self.status = "正在加载…"
             }
         }
-        // 小窗开着不先暂停（暂停那一下小窗会亮播放键）；片源到了 activate 里直接起播
-        if !(pip.active || pip.starting) { player.pause() }
-        player.replaceCurrentItem(with: nil)
+        // 小窗开着不先暂停、不拆 item（拆了小窗消失）；留上一集最后一帧，
+        // 片源到了 activate 里直接换 item 起播，画面层/小窗不变
+        let inPiP = pip.active || pip.starting || pip.detached
+        if !inPiP { player.pause(); player.replaceCurrentItem(with: nil) }
         setDisplayReady(false, for: player)
         if episodes[i].locked == true {
             status = nil; failed = "本集在来源平台需要解锁，暂不能播放"
-            if feedMode && !sleepHold && !userPaused { onFeedEnd?() }
+            if autoAdvancePending, hasNext { next(auto: true) }
+            else if feedMode && !sleepHold && !userPaused { onFeedEnd?() }
+            else { autoAdvancePending = false; isPlaying = false; player.pause() }
             return
         }
         startAtForDanmaku = offset
@@ -843,8 +866,11 @@ final class HGPlaybackSession {
                 guard let self, !Task.isCancelled, self.index == i else { return }
                 self.status = nil
                 self.failed = error.localizedDescription
+                // 片尾自动切集取源失败：继续往后找可播集，不掐小窗；没有了就停
+                if self.autoAdvancePending, self.hasNext { self.next(auto: true) }
                 // 推荐流：放不了的（只有 ByteVC2、要解锁、取源失败）直接跳下一部，不停在报错页；暂停中不跳
-                if self.feedMode && !self.sleepHold && !self.userPaused { self.onFeedEnd?() }
+                else if self.feedMode && !self.sleepHold && !self.userPaused { self.onFeedEnd?() }
+                else { self.autoAdvancePending = false; self.isPlaying = false; self.player.pause() }
             }
         }
     }
@@ -1025,6 +1051,7 @@ final class HGPlaybackSession {
 
     /// 让 item 成为当前集开始放（新装的或预备好转正的都走这里）
     private func activate(item: AVPlayerItem, output out: AVPlayerItemVideoOutput, asset: AVURLAsset, offset: Double) {
+        autoAdvancePending = false
         videoOutput = out
         if let ep = currentEpisode { refreshTier(ep.vid) }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
@@ -1032,13 +1059,22 @@ final class HGPlaybackSession {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if HGSleepTimer.shared.episodeEnded() { self.stopAtEpisodeEnd(); return }
-                if self.feedMode { self.isPlaying = false; self.onFeedEnd?(); return }
-                if self.hasNext { self.next() } else {
+                // 自动播放下一集（默认开，所有页面含画中画）：同一会话切下一集，
+                // 播放器/画面层不变，小窗不消失。手动暂停/挂起/已停不自动续
+                if HGAutoNextEpisode.enabled, !self.userPaused, !self.suspended, !self.stopped {
+                    if self.hasNext { self.next(auto: true); return }
+                    // 没有下一集：正常停止，不翻推荐下一部；完整页非小窗保留原接下一季
                     self.save(force: true, finished: true); self.isPlaying = false
-                    // 小窗里片尾不自动暂停（DYPictureInPicture），没有下一集就自己停在最后一帧
-                    if self.pip.active || self.pip.starting { self.player.pause() }
-                    self.onSeriesEnd?()
+                    self.player.pause()
+                    if !self.feedMode, !self.pip.active, !self.pip.starting, !self.pip.detached {
+                        self.onSeriesEnd?()
+                    }
+                    return
                 }
+                if self.feedMode { self.isPlaying = false; self.onFeedEnd?(); return }
+                self.save(force: true, finished: true); self.isPlaying = false
+                // 小窗里片尾不自动暂停（DYPictureInPicture），关了自动下一集就停在最后一帧
+                if self.pip.active || self.pip.starting { self.player.pause() }
             }
         }
         watchStall(item)
