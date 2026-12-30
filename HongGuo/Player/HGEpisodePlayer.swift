@@ -163,8 +163,9 @@ enum HGNowPlaying {
 
 @MainActor @Observable
 final class HGPlaybackSession {
-    let series: HGSeries
-    let episodes: [HGEpisode]
+    /// 本季播完接下一季时在同一会话内换掉：播放器/画面层/PiP 控制器不变，小窗不消失
+    private(set) var series: HGSeries
+    private(set) var episodes: [HGEpisode]
     private(set) var index: Int
     /// 当前集的播放器。DouDuo 同款：下一集提前开好自己的播放器（standby）挂在它那一页上，
     /// 滑过去只是把它「转正」，画面层和环境光都不拆不装；滑走的那集留着当 previous，往回滑那页还是它的画面
@@ -275,8 +276,9 @@ final class HGPlaybackSession {
         return s
     }
     private var requestID: UUID?
-    /// 原始请求：滑动返回主界面进小窗后，点小窗回全屏靠它把播放页重新打开（同一会话接着放）
-    private let request: HGPlayerRequest
+    /// 原始请求：滑动返回主界面进小窗后，点小窗回全屏靠它把播放页重新打开（同一会话接着放）。
+    /// 接下一季时换成新季的请求，回全屏打开的是新季而不是已播完的旧季
+    private var request: HGPlayerRequest
 
     init(_ r: HGPlayerRequest, feedMode: Bool = false) {
         request = r
@@ -568,6 +570,29 @@ final class HGPlaybackSession {
     }
     func previous() { if index > 0 { go(to: index - 1) } }
 
+    /// 本季最后一集播完接下一季第 1 集：同一会话换剧集表，播放器/画面层/PiP 不变。
+    /// 旧做法是 stop 旧会话建新会话，stop 里的 pip.teardown 直接把小窗停掉（本季播完小窗消失）。
+    /// 新季首集锁定/取源失败走 autoAdvancePending 继续往后找，不掐窗
+    @discardableResult
+    func continueNextSeason(series newSeries: HGSeries, episodes newEpisodes: [HGEpisode]) -> Bool {
+        guard !stopped, !newEpisodes.isEmpty else { return false }
+        save(force: true, finished: true)
+        for s in [standby, prevSlot].compactMap({ $0 }) { s.player.pause(); s.player.replaceCurrentItem(with: nil) }
+        standby = nil; prevSlot = nil
+        posters = [:]; ambientSeeds = [:]; stats = nil
+        lockedBoost = false; sleepHold = false; returnsToShelf = false
+        series = newSeries; episodes = newEpisodes
+        let r = HGPlayerRequest(series: newSeries, episodes: newEpisodes, index: 0, startAt: 0)
+        if let requestID, Self.live[requestID] === self { Self.live[requestID] = nil }
+        request = r
+        if !feedMode { requestID = r.id; Self.live[r.id] = self }
+        claimRemoteCommands()
+        autoAdvancePending = true
+        HGTrace.log("player 同会话接下一季 \(newSeries.series_id) pip=\(pip.active || pip.starting || pip.detached)")
+        load(0, at: 0)
+        return true
+    }
+
     /// 定时关闭触发后按住不放：片源加载完也不自动起播；用户自己点播放 / 换集才解除
     private var sleepHold = false
     var soundingOrLoading: Bool {
@@ -831,7 +856,7 @@ final class HGPlaybackSession {
         if episodes[i].locked == true {
             status = nil; failed = "本集在来源平台需要解锁，暂不能播放"
             if autoAdvancePending, hasNext { next(auto: true) }
-            else if feedMode && !sleepHold && !userPaused { onFeedEnd?() }
+            else if feedMode && !sleepHold && !userPaused && !inPiP { onFeedEnd?() }   // 小窗中翻下一部换会话会停窗，停在当前集
             else { autoAdvancePending = false; isPlaying = false; player.pause() }
             return
         }
@@ -869,7 +894,7 @@ final class HGPlaybackSession {
                 // 片尾自动切集取源失败：继续往后找可播集，不掐小窗；没有了就停
                 if self.autoAdvancePending, self.hasNext { self.next(auto: true) }
                 // 推荐流：放不了的（只有 ByteVC2、要解锁、取源失败）直接跳下一部，不停在报错页；暂停中不跳
-                else if self.feedMode && !self.sleepHold && !self.userPaused { self.onFeedEnd?() }
+                else if self.feedMode && !self.sleepHold && !self.userPaused && !self.pip.active && !self.pip.starting && !self.pip.detached { self.onFeedEnd?() }
                 else { self.autoAdvancePending = false; self.isPlaying = false; self.player.pause() }
             }
         }
@@ -1061,20 +1086,26 @@ final class HGPlaybackSession {
                 if HGSleepTimer.shared.episodeEnded() { self.stopAtEpisodeEnd(); return }
                 // 自动播放下一集（默认开，所有页面含画中画）：同一会话切下一集，
                 // 播放器/画面层不变，小窗不消失。手动暂停/挂起/已停不自动续
+                let inPiP = self.pip.active || self.pip.starting || self.pip.detached
                 if HGAutoNextEpisode.enabled, !self.userPaused, !self.suspended, !self.stopped {
                     if self.hasNext { self.next(auto: true); return }
-                    // 没有下一集：正常停止，不翻推荐下一部；完整页非小窗保留原接下一季
+                    // 本季最后一集、没有下一集：完整页接下一季（同会话换集，小窗不消失；
+                    // 查不到/没有下一季时播放页只提示，小窗停在最后一帧等用户关/回全屏，不收窗）。
+                    // 推荐页小窗中不翻下一部（翻页换会话会停小窗），同样停在最后一帧；
+                    // 推荐页非小窗照常翻下一部
                     self.save(force: true, finished: true); self.isPlaying = false
                     self.player.pause()
-                    if !self.feedMode, !self.pip.active, !self.pip.starting, !self.pip.detached {
+                    if self.feedMode {
+                        if !inPiP { self.onFeedEnd?() }
+                    } else {
                         self.onSeriesEnd?()
                     }
                     return
                 }
-                if self.feedMode { self.isPlaying = false; self.onFeedEnd?(); return }
+                // 开关关 / 手动暂停 / 挂起：停在最后一帧，不自动下一集、不接下一季、不翻推荐；
+                // 小窗保留（actionAtItemEnd=.none，不暂停系统会亮大播放键，这里明确暂停）
                 self.save(force: true, finished: true); self.isPlaying = false
-                // 小窗里片尾不自动暂停（DYPictureInPicture），关了自动下一集就停在最后一帧
-                if self.pip.active || self.pip.starting { self.player.pause() }
+                self.player.pause()
             }
         }
         watchStall(item)

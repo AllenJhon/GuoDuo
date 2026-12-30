@@ -1597,12 +1597,11 @@ struct HGPlayerScreen: View {
                 HGTrace.log("player 本季播完，接第 \(next.season) 季 \(next.series_id)")
                 let s = HGSeries(series_id: d.series_id, series_title: d.series_title, cover: d.cover ?? next.cover,
                                  episode_count: d.episodes.count, description: d.description)
-                old.stop()
-                let fresh = HGPlaybackSession.session(for: HGPlayerRequest(series: s, episodes: d.episodes, index: 0, startAt: 0))
-                fresh.onSeriesEnd = { continueNextSeason() }
-                session = fresh
+                // 同一会话接下一季：不 stop 旧会话（stop 会 teardown 停掉小窗，本季播完小窗消失），
+                // 播放器/画面层/PiP 不变；没有下一季时不走这里，小窗停在最后一帧
+                laterSeasons = nil
                 page = 0
-                fresh.start()
+                old.continueNextSeason(series: s, episodes: d.episodes)
             } else if let soon = later.first {
                 HGTrace.log("player 本季播完，第 \(soon.season) 季待上线")
                 flash("本季已播完 · 第 \(soon.season) 季待上线", seconds: 4)

@@ -657,6 +657,8 @@ struct HGFeedView: View {
     }
 
     private func advance(from id: String) {
+        // 小窗开着不翻下一部：翻页 focus 会 stop 旧会话、teardown 停小窗；本季播完停在最后一帧
+        guard session?.pip.active != true, session?.pip.starting != true, session?.pip.detached != true else { return }
         guard active, full == nil, detailSeries == nil, current == id, let idx = model.items.firstIndex(where: { $0.id == id }),
               let next = model.items[safe: idx + 1] else { return }
         withAnimation(.easeInOut(duration: 0.35)) { current = next.id }
