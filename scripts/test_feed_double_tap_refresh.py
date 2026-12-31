@@ -18,3 +18,4 @@ checks = [
 failed=[n for n,ok in checks if not ok]
 for n,ok in checks: print(('PASS' if ok else 'FAIL'),n)
 sys.exit(1 if failed else 0)
+# rerun-2.3.2 build trigger
