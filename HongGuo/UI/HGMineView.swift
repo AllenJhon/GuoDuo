@@ -1023,6 +1023,7 @@ private struct HGPlaybackSettingsPage: View {
     @AppStorage("hg.fillWidth") private var fillWidth = true
     @AppStorage(DYVideoAmbient.key) private var ambientLevel = DYVideoAmbient.defaultLevel
     @AppStorage("hg.bgPlay.v2") private var bgPlay = false
+    @AppStorage(HGAutoNextEpisode.key) private var autoNextEpisode = true
     @AppStorage(HGNowPlaying.key) private var nowPlayingCard = true
     @AppStorage(HGWatchCare.key) private var watchCare = true
     @AppStorage(HGImmersive.autoKey) private var autoImmersive = true
@@ -1060,6 +1061,11 @@ private struct HGPlaybackSettingsPage: View {
                 }
                 HGSettingRow(icon: "headphones", tint: HGTheme.settingOrange, title: "听书模式", subtitle: "退出 App 后继续播放声音") {
                     Toggle("听书模式", isOn: $bgPlay).labelsHidden().tint(HGTheme.toggleOn)
+                }
+                HGSettingRow(icon: "forward.end.fill", tint: HGTheme.settingOrange, title: "自动播放下一集",
+                             subtitle: "所有页面生效，本集播完自动下一集，画中画不消失") {
+                    Toggle("自动播放下一集", isOn: $autoNextEpisode).labelsHidden().tint(HGTheme.toggleOn)
+                        .accessibilityIdentifier("hg.settings.autoNextEpisode")
                 }
                 HGSettingRow(icon: "bell.badge.fill", tint: HGTheme.settingOrange, title: "锁屏播放卡片",
                              subtitle: "关闭后灵动岛、锁屏、通知中心不再显示正在播放，耳机按键也不控制播放") {
@@ -1114,6 +1120,7 @@ private struct HGDanmakuSettingsPage: View {
     @AppStorage(DYDanmakuPolicy.styleKey) private var danmakuStyleRaw = DYDanmakuPolicy.Style.top.rawValue
     @AppStorage(DYDanmakuPolicy.topLinesKey) private var danmakuTopLines = DYDanmakuPolicy.Style.top.defaultLines
     @AppStorage(DYDanmakuPolicy.bubbleLinesKey) private var danmakuBubbleLines = DYDanmakuPolicy.Style.bubble.defaultLines
+    @AppStorage(DYDanmakuStyle.colorKey) private var danmakuColor = DYDanmakuStyle.ColorChoice.white.rawValue
     private var danmakuStyle: DYDanmakuPolicy.Style { .init(rawValue: danmakuStyleRaw) ?? .top }
     /// 行数跟着当前样式走：读写的都是这个样式自己那一份
     private var danmakuLines: Int { danmakuStyle == .top ? danmakuTopLines : danmakuBubbleLines }
@@ -1140,6 +1147,14 @@ private struct HGDanmakuSettingsPage: View {
                     .labelsHidden()
                     .disabled(!danmakuOn)
                     .accessibilityIdentifier("hg.settings.danmakuLines")
+                }
+                HGSettingRow(icon: "paintpalette.fill", tint: HGTheme.settingOrange, title: "弹幕颜色") {
+                    Picker("弹幕颜色", selection: $danmakuColor) {
+                        ForEach(DYDanmakuStyle.ColorChoice.allCases) { Text($0.title).tag($0.rawValue) }
+                    }
+                    .labelsHidden()
+                    .disabled(!danmakuOn)
+                    .accessibilityIdentifier("hg.settings.danmakuColor")
                 }
             } footer: {
                 Text(danmakuStyle.note + (danmakuStyle == .bubble ? "行数选「自动」就按屏幕高度算能放几行。" : "") + "行数两种位置各记各的，切过去就换成那一种上次选的行数。")

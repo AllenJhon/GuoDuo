@@ -375,9 +375,10 @@ enum HGAPI {
         let r = try core.decode(R.self, try await core.call("danmaku", [series, vid, startMs, durationMs]))
         let hidden = HGDanmakuHidden.all
         let items = r.items.enumerated().compactMap { i, d -> DYDanmaku? in
+            guard d.time.isFinite, d.time >= 0, d.time < 86400 else { return nil }
             let cid = d.id.flatMap { $0.isEmpty ? nil : $0 }
             if let cid, hidden.contains(cid) { return nil }
-            return DYDanmaku(id: "\(vid)-\(i)-\(Int(d.time * 1000))", text: d.text, offset: d.time, cid: cid, uid: d.uid, likes: d.likes ?? 0)
+            return DYDanmaku(id: "\(vid)-\(i)-\(Int(d.time * 1000))", text: String(d.text.prefix(100)), offset: d.time, cid: cid, uid: d.uid, likes: d.likes ?? 0)
         }
         return (items, r.next)
     }

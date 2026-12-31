@@ -88,6 +88,7 @@ struct HGPlayerScreen: View {
     @AppStorage(DYDanmakuPolicy.styleKey) private var danmakuStyleRaw = DYDanmakuPolicy.Style.top.rawValue
     @AppStorage(DYDanmakuPolicy.topLinesKey) private var danmakuTopLines = DYDanmakuPolicy.Style.top.defaultLines
     @AppStorage(DYDanmakuPolicy.bubbleLinesKey) private var danmakuBubbleLines = DYDanmakuPolicy.Style.bubble.defaultLines
+    @AppStorage(DYDanmakuStyle.colorKey) private var danmakuColor = DYDanmakuStyle.ColorChoice.white.rawValue
     private var danmakuStyle: DYDanmakuPolicy.Style { .init(rawValue: danmakuStyleRaw) ?? .top }
     /// 行数跟着当前样式走：读写的都是这个样式自己那一份
     private var danmakuLines: Int { danmakuStyle == .top ? danmakuTopLines : danmakuBubbleLines }
@@ -102,6 +103,8 @@ struct HGPlayerScreen: View {
     /// 单击圆键弹菜单、按住看标题，点屏幕暂停时显示详情
     @AppStorage("hg.minimal") private var minimal = false
     @AppStorage(HGTapGuard.key) private var tapGuard = false
+    /// 画中画开关（默认开）：关掉后滑动返回 / 切后台都不进小窗
+    @AppStorage(DYPictureInPicture.enabledKey) private var pipEnabled = true
     @AppStorage(HGPadClock.key) private var padClock = true
     /// 防误触：单击后画面中间的暂停键正露着
     @State private var tapKey = false
@@ -421,7 +424,12 @@ struct HGPlayerScreen: View {
             HGOrientation.playerDisappeared()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background, !HGBackgroundPlayback.enabled, !session.pip.active, !session.pip.starting { session.pauseForBackground() }
+            if phase == .background {
+                session.pip.didEnterBackground()   // 自动 PiP 被拒时 fallback 暂停（会话已接 onUnavailable）
+                if !HGBackgroundPlayback.enabled, !session.pip.keepsPlaybackOnExit { session.pauseForBackground() }
+            } else if phase == .active {
+                session.pip.didEnterForeground()
+            }
         }
         .onChange(of: session.lockedBoost) { _, _ in restartLockBadgeTimer() }
         .onChange(of: sleepTimer.firedCount) { _, _ in flash("定时关闭：已暂停", seconds: 3) }
@@ -732,9 +740,12 @@ struct HGPlayerScreen: View {
                         session.requestPreview(seekPreview)
                     },
                     onSeekEnded: { if seeking { session.seek(to: seekPreview); seeking = false; session.endPreview() } },
+                    edgeEnabled: feed == nil,
                     onEdgeChanged: { if feed == nil { edgeOffset = $0 } },
                     onEdgeEnded: { dx, v, w in
-                        if feed == nil, dx > w * 0.3 || v > 800 { dismiss() } else { withAnimation(.spring(duration: 0.25)) { edgeOffset = 0 } }
+                        // 滑动返回主界面：自动开画中画继续播（开关开且在放时），再关页
+                        if feed == nil, dx > w * 0.3 || v > 800 { swipeBackToMain() }
+                        else { withAnimation(.spring(duration: 0.25)) { edgeOffset = 0 } }
                     },
                     verticalFirst: true,
                     onPinchBegan: {},
@@ -749,7 +760,7 @@ struct HGPlayerScreen: View {
                     },
                     onPinchCancelled: { pinchScale = 1 },
                     onTwoFingerSwipeLeft: { openAllEpisodes() },
-                    onTwoFingerSwipeRight: { HGGestureHint.markUsed(); goBack() },
+                    onTwoFingerSwipeRight: { HGGestureHint.markUsed(); swipeBackToMain() },
                     onTwoFingerSwipeUp: { runTwoFinger(twoUp) },
                     onTwoFingerSwipeDown: { runTwoFinger(twoDown) })
                     .modifier(HGSurfaceA11y(session: session, current: page == i, number: ep.number))
@@ -776,7 +787,7 @@ struct HGPlayerScreen: View {
             guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.2)) { tapKey = false }
         }
-        .onChange(of: session.index) { _, _ in tapKey = false }
+        .onChange(of: session.index) { _, _ in tapKey = false; seeking = false }
         // 推荐页：菜单栏不画在这一页里（页会跟着手指滑）——交给推荐页，画在滚动视图外面的固定层（DouDuo DYActiveVideoActionsKey 同款）
         .preference(key: HGFeedChromeKey.self,
                     value: feed != nil && i == session.index ? HGFeedChrome(id: ep.vid, size: size, view: AnyView(chromeLayer(ep)), bare: clean || (minimal && !pausedByUser)) : nil)
@@ -1022,6 +1033,13 @@ struct HGPlayerScreen: View {
 
     private func goBack() { if let feed { feed.back() } else { dismiss() } }
 
+    /// 滑动返回主界面（边缘右滑 / 双指右滑）：先自动开画中画继续播，再回主界面。
+    /// 开关关 / 已暂停时 beginSwipeBackPiP 返回 false，照常返回并暂停；返回键仍是直接关闭
+    private func swipeBackToMain() {
+        session.beginSwipeBackPiP()
+        goBack()
+    }
+
     /// 极简返回键：DouDuo 极简入口同款——外圈是视频进度（环 50pt、线宽 3.2、底轨 22%，12 点顺时针，拖进度变粗）；
     /// 单击返回，按住显示标题、松手消失
     private var ringBackButton: some View {
@@ -1206,7 +1224,13 @@ struct HGPlayerScreen: View {
             })
         }
         if session.pip.supported {
-            m.append(HGNavMoreItem(id: "hg.more.pip", title: "画中画", icon: "pip.enter") { session.pip.start() })
+            // 画中画按钮改开关（默认开）：开 = 滑动返回 / 切后台自动进小窗；关 = 不进，正在放的小窗也停
+            m.append(HGNavMoreItem(id: "hg.more.pip", title: pipEnabled ? "画中画开" : "画中画关",
+                                   icon: pipEnabled ? "pip.enter" : "pip.exit", isOn: pipEnabled, closes: false) {
+                pipEnabled.toggle()
+                session.pip.setUserEnabled(pipEnabled)
+                flash(pipEnabled ? "画中画：开（滑动返回自动小窗）" : "画中画：关")
+            })
         }
         if UIDevice.current.userInterfaceIdiom == .phone {
             let wide = isLandscapeWindow
@@ -1389,6 +1413,11 @@ struct HGPlayerScreen: View {
                 optionRow("显示行数", danmakuStyle.lineOptions.count) {
                     ForEach(danmakuStyle.lineOptions, id: \.value) { o in
                         sheetPill(o.title, on: danmakuLines == o.value, id: "hg.danmaku.lines.\(o.value)") { setDanmakuLines(o.value) }
+                    }
+                }
+                optionRow("弹幕颜色", DYDanmakuStyle.ColorChoice.allCases.count) {
+                    ForEach(DYDanmakuStyle.ColorChoice.allCases) { c in
+                        sheetPill(c.title, on: danmakuColor == c.rawValue, id: "hg.danmaku.color.\(c.rawValue)") { danmakuColor = c.rawValue }
                     }
                 }
             }
@@ -1686,12 +1715,11 @@ struct HGPlayerScreen: View {
                 HGTrace.log("player 本季播完，接第 \(next.season) 季 \(next.series_id)")
                 let s = HGSeries(series_id: d.series_id, series_title: d.series_title, cover: d.cover ?? next.cover,
                                  episode_count: d.episodes.count, description: d.description)
-                old.stop()
-                let fresh = HGPlaybackSession.session(for: HGPlayerRequest(series: s, episodes: d.episodes, index: 0, startAt: 0))
-                fresh.onSeriesEnd = { continueNextSeason() }
-                session = fresh
+                // 同一会话接下一季：不 stop 旧会话（stop 会 teardown 停掉小窗，本季播完小窗消失），
+                // 播放器/画面层/PiP 不变；没有下一季时不走这里，小窗停在最后一帧
+                laterSeasons = nil
                 page = 0
-                fresh.start()
+                old.continueNextSeason(series: s, episodes: d.episodes)
             } else if let soon = later.first {
                 HGTrace.log("player 本季播完，第 \(soon.season) 季待上线")
                 flash("本季已播完 · 第 \(soon.season) 季待上线", seconds: 4)
@@ -1755,11 +1783,15 @@ struct HGVideoLayer: UIViewRepresentable {
         v.fillWidth = fillWidth
         v.onReadyForDisplay = onReadyForDisplay
         v.onShift = onShift
-        if isCurrent { v.pip = pip; pip.prepareManual(layer: v.playerLayer) }   // 不建控制器：退出 App 不会自动画中画
+        if isCurrent { v.pip = pip; pip.prepareManual(layer: v.playerLayer) }   // 建控制器并开自动 PiP：滑动进后台直接转小窗
         v.applyGravity()
     }
 
-    static func dismantleUIView(_ h: HGVideoHostView, coordinator: ()) { h.show(nil) }
+    static func dismantleUIView(_ h: HGVideoHostView, coordinator: ()) {
+        // 小窗开着时页被拆：先把画面层挪进窗口 keeper，系统才不会收窗只剩声音
+        h.surface?.pip?.installKeeperIfNeeded()
+        h.show(nil)
+    }
 
     private static func surface(for player: AVPlayer, pip: DYPictureInPicture) -> HGPlayerLayerView {
         if let v = views.object(forKey: player) { return v }
@@ -1787,7 +1819,12 @@ final class HGVideoHostView: UIView {
         guard let old, old !== next else { return }
         // 多留一轮：同一帧里另一页可能正要接走这块画面层，提前释放会重建解码管线
         DispatchQueue.main.async { [weak self] in
-            if let self, old.superview === self, self.surface !== old { old.removeFromSuperview() }
+            guard let self, old.superview === self, self.surface !== old else { return }
+            if old.pip?.active == true || old.pip?.starting == true || old.pip?.detached == true {
+                old.pip?.installKeeperIfNeeded()   // 小窗的画面层不能摘出层级，挪 keeper 保活
+            } else {
+                old.removeFromSuperview()
+            }
         }
     }
 
@@ -1825,7 +1862,7 @@ final class HGPlayerLayerView: UIView {
         bgObs = [
             nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard HGBackgroundPlayback.enabled, let self, self.pip?.active != true, let p = self.playerLayer.player else { return }
+                    guard HGBackgroundPlayback.enabled, let self, self.pip?.active != true, self.pip?.starting != true, self.pip?.detached != true, let p = self.playerLayer.player else { return }
                     p.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
                     self.detached = p; self.playerLayer.player = nil
                 }
@@ -1864,7 +1901,7 @@ final class HGPlayerLayerView: UIView {
 
     /// 绑定播放器（只在新建时调一次）。后台听书时新建的先不挂画面，回前台再挂，免得系统把声音停掉
     func bind(_ p: AVPlayer) {
-        if UIApplication.shared.applicationState == .background, HGBackgroundPlayback.enabled, pip?.active != true {
+        if UIApplication.shared.applicationState == .background, HGBackgroundPlayback.enabled, pip?.active != true, pip?.starting != true, pip?.detached != true {
             p.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
             detached = p
         } else {
@@ -1895,7 +1932,7 @@ final class HGPlayerLayerView: UIView {
     /// 或者在放却一直是 false。重新挂一次播放器让渲染面重建，再按当前位置重解一帧；
     /// 那一帧真解出来之前（arming）首帧海报一直盖着，不会露出黑底。
     private func rearmSurface() {
-        guard let p = playerLayer.player, pip?.active != true, pip?.starting != true else { return }
+        guard let p = playerLayer.player, pip?.active != true, pip?.starting != true, pip?.detached != true else { return }
         if p.timeControlStatus == .paused { rearmNow(p); return }
         guard !playerLayer.isReadyForDisplay else { return }   // 正在放且画面正常：不动它，免得重建解码管线
         // 在放但画面层没出帧：给它半秒自己恢复（听书模式回前台刚挂回画面层时会有一瞬），还不出来再重挂

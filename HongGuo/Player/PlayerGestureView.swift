@@ -23,6 +23,8 @@ struct PlayerGestureView: UIViewRepresentable {
     var onSeekBegan: () -> Void
     var onSeekChanged: (CGFloat, CGFloat) -> Void         // (横向位移, 宽度)
     var onSeekEnded: () -> Void
+    /// 左缘右滑只在完整播放页启用；推荐页启用会白吃掉左缘起手的竖滑（边缘手势接管、回调却不做事）
+    var edgeEnabled = true
     var onEdgeChanged: (CGFloat) -> Void = { _ in }        // 左缘右滑过程中：位移跟手
     var onEdgeEnded: (CGFloat, CGFloat, CGFloat) -> Void = { _, _, _ in }  // 松手：(位移, 横向速度, 屏宽)
     /// 竖向优先（抖音短视频：上下滑切视频是主操作，只有明显横向才接管导航）；影库保持横向偏置
@@ -49,6 +51,10 @@ struct PlayerGestureView: UIViewRepresentable {
     var onTwoFingerSwipeDown: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.restoreFrozen()
+    }
 
     func makeUIView(context: Context) -> UIView {
         let v = UIView()
@@ -117,6 +123,10 @@ struct PlayerGestureView: UIViewRepresentable {
         context.coordinator.parent = self   // 刷新闭包，回调读到最新 @State
         // 双指竖滑要留给「沉浸 / 更多」：外层分页只认单指，两根手指不再翻集
         if onTwoFingerSwipeUp != nil || onTwoFingerSwipeDown != nil {
+            // updateUIView 随播放进度（0.25 秒一跳）频繁触发，整窗遍历不能每次都跑：
+            // 同一窗口 2 秒内只走一遍，新出现的分页滚动视图最迟 2 秒后被补上单指限制
+            let c = context.coordinator
+            guard c.shouldWalkWindow(uiView.window) else { return }
             DispatchQueue.main.async {
                 // 推荐流外层分页不一定在我们的父链上（SwiftUI 宿主分层）：整窗找竖向分页的滚动视图
                 func walk(_ x: UIView, _ d: Int) {
@@ -153,7 +163,27 @@ struct PlayerGestureView: UIViewRepresentable {
         private var lastLongEnd = Date.distantPast
         private var longActive = false
         private weak var frozenScroll: UIScrollView?
+        private weak var walkedWindow: UIWindow?
+        private var lastWalk = Date.distantPast
+        /// 横滑 seek 进行中：视图被拆时要补发 onSeekEnded，否则外层 seeking 卡住、分页被 scrollDisabled 锁死
+        var seekActive = false
         init(_ p: PlayerGestureView) { parent = p }
+        deinit { frozenScroll?.panGestureRecognizer.isEnabled = true }
+
+        func shouldWalkWindow(_ w: UIWindow?) -> Bool {
+            guard let w else { return false }
+            if w === walkedWindow, Date().timeIntervalSince(lastWalk) < 2 { return false }
+            walkedWindow = w; lastWalk = Date()
+            return true
+        }
+
+        /// 长按/捏合冻结的外层滚动必须恢复：手势被打断或视图被拆时 ended/cancelled 不保证送达
+        func restoreFrozen() {
+            frozenScroll?.panGestureRecognizer.isEnabled = true
+            frozenScroll = nil
+            longActive = false
+            if seekActive { seekActive = false; parent.onSeekEnded() }
+        }
 
         func releaseFrozenScroll() {
             frozenScroll?.panGestureRecognizer.isEnabled = true; frozenScroll = nil
@@ -352,9 +382,9 @@ struct PlayerGestureView: UIViewRepresentable {
                 return
             }
             switch g.state {
-            case .began: parent.onSeekBegan()
+            case .began: seekActive = true; parent.onSeekBegan()
             case .changed: parent.onSeekChanged(g.translation(in: v).x, v.bounds.width)
-            case .ended, .cancelled, .failed: parent.onSeekEnded()
+            case .ended, .cancelled, .failed: seekActive = false; parent.onSeekEnded()
             default: break
             }
         }
@@ -390,7 +420,7 @@ struct PlayerGestureView: UIViewRepresentable {
                 }
             }
             if g is UIScreenEdgePanGestureRecognizer {
-                return parent.onHorizontalSwipe == nil && parent.onHorizontalDrag == nil
+                return parent.edgeEnabled && parent.onHorizontalSwipe == nil && parent.onHorizontalDrag == nil
             }
             guard let pg = g as? UIPanGestureRecognizer, let v = view else { return true }
             // 长按（2 倍速）期间不触发快进

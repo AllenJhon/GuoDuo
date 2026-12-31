@@ -60,6 +60,7 @@ struct HGConsolePane: View {
     /// 上一下单击是不是切了播放（双击点赞时要撤回）
     @State private var tapToggled = false
     @AppStorage(HGTapGuard.key) private var tapGuard = false
+    @AppStorage(DYPictureInPicture.enabledKey) private var pipEnabled = true
     /// 防误触：单击后触控板中间的暂停键正露着
     @State private var tapKey = false
     @State private var tapKeyTask: Task<Void, Never>?
@@ -366,7 +367,12 @@ struct HGConsolePane: View {
                     .accessibilityLabel("投屏")
                     .accessibilityIdentifier("hg.console.airplay")
                     if session.pip.supported {
-                        tile("pip.enter", "画中画", id: "hg.console.pip") { session.pip.start() }
+                        tile(pipEnabled ? "pip.enter" : "pip.exit", pipEnabled ? "画中画开" : "画中画关",
+                             on: pipEnabled, id: "hg.console.pip") {
+                            pipEnabled.toggle()
+                            session.pip.setUserEnabled(pipEnabled)
+                            flash(pipEnabled ? "画中画：开（滑动返回自动小窗）" : "画中画：关")
+                        }
                     }
                     tile("camera", "截图", id: "hg.console.shot") { takeShot() }
                     tile("lock.open", "锁定", id: "hg.console.lock") {
@@ -946,14 +952,21 @@ struct HGTwoFingerSwipeCatcher: UIViewRepresentable {
 enum HGHeat {
     /// 弹幕扎堆的时间点 = 高能点：40 段直方图里超过均值 1.8 倍的段，最多 6 个
     static func peaks(_ items: [DYDanmaku], duration: Double) -> [Double] {
-        guard duration > 10, items.count >= 20 else { return [] }
+        guard duration.isFinite, duration > 10, items.count >= 20 else { return [] }
         let bins = 40
         var c = [Int](repeating: 0, count: bins)
-        for d in items {
-            let i = min(bins - 1, max(0, Int(d.offset / duration * Double(bins))))
+        var counted = 0
+        for d in items where d.offset.isFinite {
+            // 先在 Double 上钳制再转 Int：offset 为 NaN/∞/极大值时直接 Int(...) 会 trap 崩溃，
+            // 事后 min/max 也救不回来。钳制后落在 [0, bins-1]，转换必然安全
+            // （offset 超出时长进最后一格、负数进第一格，与原来一致）。
+            let scaled = d.offset / duration * Double(bins)
+            let i = Int(min(Double(bins - 1), max(0, scaled)))
             c[i] += 1
+            counted += 1
         }
-        let mean = Double(items.count) / Double(bins)
+        guard counted >= 20 else { return [] }
+        let mean = Double(counted) / Double(bins)
         return c.enumerated()
             .filter { Double($0.element) > mean * 1.8 }
             .sorted { $0.element > $1.element }
