@@ -16,12 +16,7 @@ final class HGFeedModel {
         let index: Int
         let landscape: Bool
         var id: String { series.series_id }
-        /// 存货 JSON / 详情刷新后集数可能变少：下标越界不崩，退回占位集（vid 空 = 不可播，过滤处会剔掉）
-        var isValid: Bool { detail.episodes.indices.contains(index) }
-        var episode: HGEpisode {
-            detail.episodes.indices.contains(index) ? detail.episodes[index]
-                : HGEpisode(vid: "", number: max(1, index + 1))
-        }
+        var episode: HGEpisode { detail.episodes[index] }
     }
 
     /// 当前这部后面始终备好几部（本地文件）。没有数量门槛、不分横竖，推荐键一直能点
@@ -31,18 +26,6 @@ final class HGFeedModel {
     static let parallel = 4
     /// 单部下载超过这么久就先跳过换下一部（真机/模拟器实测：多数 0.4~2 秒，个别 CDN 节点 20~40 秒，会把补货堵死）
     static let slowLimit: Duration = .seconds(8)
-    /// 列表硬上限：只追加不截断会把看过的全留内存、pin 全后续集把缓存钉满磁盘。
-    /// 窗口 = 当前往回 keepBehind 部（划回去还能看）+ 当前 + 往后 keepAhead 部，合计 < maxItems
-    static let maxItems = 40
-    static let keepBehind = 12
-    static let keepAhead = 24
-    /// pin 只钉当前附近：往回 1 部 + 当前 + 往后 pinAhead 部（备货 ahead 部 + 余量），
-    /// 更远的存货允许缓存淘汰，真划到时 stream 会重下，不为「可能划到」钉满磁盘
-    static let pinAhead = ahead + 2
-    /// 看过记录 LRU 上限（条）：超了淘汰最旧的，UserDefaults 不无限涨
-    static let watchedLimit = 2000
-    /// 下载慢跳过队列上限
-    static let slowSkippedLimit = 16
     /// 正在备的剧（并行时别重复备同一部）
     private var preparing = Set<String>()
     /// 下载慢被跳过的：过一会儿再排回剧池（多半已在后台下完，秒进）
@@ -86,53 +69,25 @@ final class HGFeedModel {
         guard c != channel else { return }
         channel = c
         UserDefaults.standard.set(c, forKey: "hg.feed.channel")
-        resetStream()
-        start()
-    }
-
-    /// 双击顶部「推荐」刷新推荐流：当前频道不变，剧池 / 推荐流游标 / 存货全部清掉重新拉
-    /// （不是 reshuffle 那种只把没看过的打乱重排）。看过记录保留，刷不出刚看过的同一集；
-    /// 代次 +1，刷新前在备的旧补货回来直接丢，不会把旧流塞回新列表。
-    func refresh() {
-        resetStream()
-        start()
-    }
-
-    private func resetStream() {
         gen += 1
         forYouPool = []; forYouOffset = 0; forYouSession = ""; forYouFails = 0; forYouDown = false
-        personal = false
         pool = []; poolSeen = []; nextPage = [:]; exhausted = []; round = 0; slowSkipped = []
         items = []; consumed = 0; error = nil
         persist()
+        start()
     }
 
     // MARK: 看过的（跨次启动记住，下次不再推荐同一部的同一集）
 
     private static let watchedKey = "hg.feed.watched.v1"
-    /// "seriesID#集序号"；watchedOrder 按最近看过排序（旧→新），watched 是它的索引集
-    private var watched: Set<String> = []
-    private var watchedOrder: [String] = []
+    /// "seriesID#集序号"
+    private var watched: Set<String> = Set(UserDefaults.standard.stringArray(forKey: watchedKey) ?? [])
     private func key(_ id: String, _ index: Int) -> String { "\(id)#\(index)" }
 
-    private func trimWatched() {
-        guard watchedOrder.count > Self.watchedLimit else { return }
-        let drop = watchedOrder.count - Self.watchedLimit
-        for k in watchedOrder.prefix(drop) { watched.remove(k) }
-        watchedOrder.removeFirst(drop)
-    }
-
-    /// 推荐页里真正看过（开播超过 3 秒）才记；重复记只刷新 LRU 位置
+    /// 推荐页里真正看过（开播超过 3 秒）才记
     func markWatched(_ item: Item) {
-        let k = key(item.id, item.index)
-        if watched.contains(k) {
-            watchedOrder.removeAll { $0 == k }
-        } else {
-            watched.insert(k)
-        }
-        watchedOrder.append(k)
-        trimWatched()
-        UserDefaults.standard.set(watchedOrder, forKey: Self.watchedKey)
+        guard watched.insert(key(item.id, item.index)).inserted else { return }
+        UserDefaults.standard.set(Array(watched), forKey: Self.watchedKey)
         persist()
     }
 
@@ -142,60 +97,24 @@ final class HGFeedModel {
         .appendingPathComponent("hg-feed-stock.json")
 
     init() {
-        // 看过记录：去重（保留最后一次位置）+ 截到 LRU 上限，旧版本无上限存量在这里收口
-        var seenWatched = Set<String>()
-        watchedOrder = Array((UserDefaults.standard.stringArray(forKey: Self.watchedKey) ?? [])
-            .reversed().filter { seenWatched.insert($0).inserted }.reversed())
-        trimWatched()
-        watched = Set(watchedOrder)
-        if watchedOrder.count != (UserDefaults.standard.stringArray(forKey: Self.watchedKey) ?? []).count {
-            UserDefaults.standard.set(watchedOrder, forKey: Self.watchedKey)
-        }
         try? FileManager.default.createDirectory(at: Self.stockURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let data = try? Data(contentsOf: Self.stockURL),
            let saved = try? JSONDecoder().decode([Item].self, from: data) {
             var seenIDs = Set<String>()
-            items = Array(saved.filter {
-                $0.isValid && HGMediaCache.hasFile($0.episode.vid)
-                    && !watched.contains(key($0.id, $0.index)) && seenIDs.insert($0.id).inserted
-            }.prefix(Self.maxItems))
+            items = saved.filter { HGMediaCache.hasFile($0.episode.vid) && !watched.contains(key($0.id, $0.index)) && seenIDs.insert($0.id).inserted }
         }
         pinStock()
     }
 
-    /// 当前位置附近的窗口（behind 部 + 当前 + ahead 部），consumed 越界时先夹回合法范围
-    private func windowItems(behind: Int, ahead: Int) -> [Item] {
-        guard !items.isEmpty else { return [] }
-        let c = min(max(consumed, 0), items.count - 1)
-        let lo = max(0, c - behind)
-        let hi = min(items.count, c + 1 + ahead)
-        return Array(items[lo..<hi])
-    }
-
-    /// 截断到窗口上限：只删离当前很远的（往回 >keepBehind / 往后 >keepAhead），
-    /// 当前部和近处存货不动；删了前面的就同步 consumed，scrollPosition 按 id 锚定不跳位
-    private func trimItems() {
-        guard items.count > Self.maxItems else { return }
-        let c = min(max(consumed, 0), items.count - 1)
-        let lo = max(0, c - Self.keepBehind)
-        let hi = min(items.count, c + 1 + Self.keepAhead)
-        guard lo > 0 || hi < items.count else { return }
-        items = Array(items[lo..<hi])
-        consumed = c - lo
-    }
-
-    /// 存货变了：写盘 + 告诉缓存这些文件别淘汰。只存/钉当前附近窗口，不随观看无限涨
+    /// 存货变了：写盘 + 告诉缓存这些文件别淘汰
     private func persist() {
-        trimItems()
-        let stock = windowItems(behind: 1, ahead: Self.ahead + Self.parallel)
-            .filter { $0.isValid && !watched.contains(key($0.id, $0.index)) }
+        let stock = items.filter { !watched.contains(key($0.id, $0.index)) }
         if let data = try? JSONEncoder().encode(stock) { try? data.write(to: Self.stockURL, options: .atomic) }
         pinStock()
     }
 
     private func pinStock() {
-        let vids = Set(windowItems(behind: 1, ahead: Self.pinAhead)
-            .filter(\.isValid).map(\.episode.vid).filter { !$0.isEmpty })
+        let vids = Set(items.dropFirst(max(0, consumed - 1)).map(\.episode.vid))
         Task { await HGMediaCache.shared.setPinned(vids) }
     }
 
@@ -281,12 +200,7 @@ final class HGFeedModel {
             g.cancelAll()
             return first
         }
-        guard let ok else {
-            HGTrace.log("fill 下载慢跳过 \(s.series_title)")
-            slowSkipped.append(s)
-            if slowSkipped.count > Self.slowSkippedLimit { slowSkipped.removeFirst(slowSkipped.count - Self.slowSkippedLimit) }
-            return nil
-        }
+        guard let ok else { HGTrace.log("fill 下载慢跳过 \(s.series_title)"); slowSkipped.append(s); return nil }
         guard ok else { HGTrace.log("fill 下载失败 \(s.series_title)"); return nil }
         HGTrace.log(String(format: "fill 详情%.0fms 取源%.0fms 下载%.0fms 余%d %@", (t1 - t0) * 1000, (t2 - t1) * 1000,
                            (CACurrentMediaTime() - t2) * 1000, stockAhead, s.series_title))
@@ -299,7 +213,6 @@ final class HGFeedModel {
     /// 只往列表末尾追加：在中间插会让分页滚动位置跳（真机：补货插进来，推荐页一路滚回第 1 部）
     private func insert(_ item: Item) {
         items.append(item)
-        trimItems()   // 硬上限兜底：补货再快也不让列表无限涨（只删远离当前部的）
     }
 
     private func inStock(_ id: String) -> Bool {
@@ -382,16 +295,13 @@ final class HGFeedModel {
             let tail = items[from...]
             items = Array(items[..<from]) + tail.filter { $0.landscape == want } + tail.filter { $0.landscape != want }
         }
-        pinStock()   // 顺序变了，pin 窗口跟着新顺序走
         start()
     }
 
     /// 推荐页划到第 idx 部：后面不够就补
     func advanced(to idx: Int) {
-        guard items.indices.contains(idx) else { return }
         if idx != consumed { HGTrace.log("feed 划到 \(idx + 1)/\(items.count) 余\(items.count - idx - 1) 补货中=\(working)") }
         consumed = idx
-        trimItems()   // 划远了就把很久以前看过的截掉，pin 窗口跟着当前部走
         pinStock()
         start()
     }
@@ -401,7 +311,6 @@ final class HGFeedModel {
         items = items.filter { !watched.contains(key($0.id, $0.index)) }.shuffled()
         consumed = 0
         setWant(landscape: wantLandscape, keep: nil)
-        persist()   // 存货/pin 按新顺序的窗口重写，不留旧 pin
     }
 }
 
@@ -463,6 +372,7 @@ struct HGFeedView: View {
                         }
                     }
                 } else {
+                  ScrollViewReader { proxy in
                     ScrollView(.vertical) {
                         LazyVStack(spacing: 0) {
                             ForEach(model.items) { item in
@@ -484,6 +394,18 @@ struct HGFeedView: View {
                         model.reshuffle(); current = model.items.first?.id
                     }
                     .accessibilityIdentifier("hg.feed")
+                    // 转屏：页高变了，滚动位置还按旧页高算，会停在别的页上——滚回当前这一部；
+                    // 新页高排完再对一次，否则前面翻过几部就差几个页高差
+                    .onChange(of: geo) { _, _ in
+                        guard let id = current else { return }
+                        proxy.scrollTo(id, anchor: .top)
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(150))
+                            guard current == id else { return }
+                            proxy.scrollTo(id, anchor: .top)
+                        }
+                    }
+                  }
                 }
             }
             .frame(width: geo.width, height: geo.height)
@@ -514,11 +436,6 @@ struct HGFeedView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        // 双击顶部「推荐」（已在推荐频道时）刷新推荐流；单击切频道逻辑不变，
-                        // 已选中时单击本来就是空操作，双击不会跟切频道打架
-                        .simultaneousGesture(TapGesture(count: 2).onEnded {
-                            if id == "16" && on { refreshFeed() }
-                        })
                         .accessibilityIdentifier("hg.feed.channel.\(name)")
                         .accessibilityAddTraits(on ? .isSelected : [])
                     }
@@ -566,10 +483,7 @@ struct HGFeedView: View {
         }
         .onDisappear { if !front { active = false; session?.suspend() } }
         .onChange(of: scenePhase) { _, p in
-            if p == .background, let s = session {
-                s.pip.didEnterBackground()
-                if !HGBackgroundPlayback.enabled, !s.pip.keepsPlaybackOnExit { s.pauseForBackground() }
-            }
+            if p == .background, !HGBackgroundPlayback.enabled, let s = session, !s.pip.active, !s.pip.starting { s.pauseForBackground() }
         }
         .navigationDestination(item: $detailSeries) { HGDetailView(series: $0, fromFeed: true) }
         #if DEBUG
@@ -610,9 +524,7 @@ struct HGFeedView: View {
             // 下一部：真画面停在第一帧，滑的过程中就能看到
             ZStack {
                 Color.black
-                // 预热页不接 PiP：isCurrent 默认 true 会给暂停的预热层建自动 PiP 控制器，
-                // 切后台系统可能拿它开窗（暂停态），当前集反而被停
-                HGVideoLayer(player: warm.player, fillWidth: fillWidth, pip: warm.pip, isCurrent: false)
+                HGVideoLayer(player: warm.player, fillWidth: fillWidth, pip: warm.pip)
             }
             .clipped()
             .allowsHitTesting(false)
@@ -627,17 +539,8 @@ struct HGFeedView: View {
         }
     }
 
-    /// 双击顶部「推荐」：停掉当前 / 预热会话，整列推荐流重新拉（同切频道时的收尾）
-    private func refreshFeed() {
-        session?.stop(); session = nil; sessionID = nil
-        warm?.stop(); warm = nil; warmID = nil
-        current = nil
-        model.refresh()
-    }
-
     /// 返回首页：右侧栏先缩回标签栏胶囊的位置（0.22 秒），再切标签，胶囊在原处接着出现，不突兀
     private func leave() {
-        session?.beginSwipeBackPiP()   // 返回主界面自动开画中画继续播（开关开且在放时）
         withAnimation(.easeIn(duration: 0.2)) { railMorph = 0 }
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(200))
@@ -683,8 +586,6 @@ struct HGFeedView: View {
     }
 
     private func advance(from id: String) {
-        // 小窗开着不翻下一部：翻页 focus 会 stop 旧会话、teardown 停小窗；本季播完停在最后一帧
-        guard session?.pip.active != true, session?.pip.starting != true, session?.pip.detached != true else { return }
         guard active, full == nil, detailSeries == nil, current == id, let idx = model.items.firstIndex(where: { $0.id == id }),
               let next = model.items[safe: idx + 1] else { return }
         withAnimation(.easeInOut(duration: 0.35)) { current = next.id }

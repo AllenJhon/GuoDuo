@@ -13,16 +13,8 @@ struct HGPlayerRequest: Identifiable {
     var handoff: HGPlayerHandoff? = nil
     /// 从专辑架点进来的：关掉时把播放器还给盒面接着放（盒面没在放、点进来是新起的也一样）
     var fromShelf = false
-}
-
-/// 自动播放下一集（设置 → 播放与沉浸，默认开）：所有页面生效，含推荐页与画中画。
-/// 同一会话内切下一集，播放器/画面层不变，小窗不消失
-enum HGAutoNextEpisode {
-    static let key = "hg.autoNextEpisode.v1"
-    static var enabled: Bool {
-        UserDefaults.standard.object(forKey: key) == nil
-            || UserDefaults.standard.bool(forKey: key)
-    }
+    /// NAS / 影视接口的片：地址现取，进度记回各自那边
+    var external: HGExternalPlayback? = nil
 }
 
 /// 专辑架盒面 ↔ 播放页共用的一台播放器
@@ -163,9 +155,15 @@ enum HGNowPlaying {
 
 @MainActor @Observable
 final class HGPlaybackSession {
-    /// 本季播完接下一季时在同一会话内换掉：播放器/画面层/PiP 控制器不变，小窗不消失
-    private(set) var series: HGSeries
-    private(set) var episodes: [HGEpisode]
+    let series: HGSeries
+    let episodes: [HGEpisode]
+    let external: HGExternalPlayback?
+    /// 片子自带的字幕 / 音轨（只有我的片源会读）
+    private(set) var subtitles: AVMediaSelectionGroup?
+    private(set) var audios: AVMediaSelectionGroup?
+    private(set) var subtitle: AVMediaSelectionOption?
+    private(set) var audio: AVMediaSelectionOption?
+    private var externalObs2: NSKeyValueObservation?
     private(set) var index: Int
     /// 当前集的播放器。DouDuo 同款：下一集提前开好自己的播放器（standby）挂在它那一页上，
     /// 滑过去只是把它「转正」，画面层和环境光都不拆不装；滑走的那集留着当 previous，往回滑那页还是它的画面
@@ -214,6 +212,7 @@ final class HGPlaybackSession {
     var danmaku: [DYDanmaku] = []
     var danmakuNotice: String?
     var clock = DYDanmakuClock()
+    @ObservationIgnored let danmakuCarry = DYDanmakuCarry()
     var lockedBoost = false
     /// 官方统计（App 详情接口）：本剧追剧数 / 播放量，每集评论数 / 点赞数
     var stats: HGSeriesStats?
@@ -276,18 +275,12 @@ final class HGPlaybackSession {
         return s
     }
     private var requestID: UUID?
-    /// 原始请求：滑动返回主界面进小窗后，点小窗回全屏靠它把播放页重新打开（同一会话接着放）。
-    /// 接下一季时换成新季的请求，回全屏打开的是新季而不是已播完的旧季
-    private var request: HGPlayerRequest
 
     init(_ r: HGPlayerRequest, feedMode: Bool = false) {
-        request = r
         requestID = feedMode ? nil : r.id
         self.feedMode = feedMode
-        series = r.series; episodes = r.episodes
-        // 请求下标可能负数 / 超界（详情刷新集数变少、旧断点）：夹回合法范围，空集时 index=0 靠 currentEpisode 兜底
-        index = r.episodes.isEmpty ? 0 : min(max(r.index, 0), r.episodes.count - 1)
-        startAt = r.startAt
+        external = r.external
+        series = r.series; episodes = r.episodes; index = r.index; startAt = r.startAt
         // 从专辑架点进来：盒面那台播放器当作「预备好的当前集」，start 时直接转正接着放
         if !feedMode, let h = r.handoff, r.episodes.indices.contains(r.index), r.episodes[r.index].vid == h.vid {
             standby = Slot(vid: h.vid, player: h.player, item: h.item, output: h.output, asset: h.asset, loader: h.loader)
@@ -320,71 +313,19 @@ final class HGPlaybackSession {
     }
 
     private func attachObservers() {
-        // 自动 PiP 被系统拒绝 / 小窗在后台被关：退回暂停策略，别变后台纯音频
-        let pipFallback: () -> Void = { [weak self] in
-            // detached 小窗独立续播中：fallback 不许暂停它（关窗走 onDetachedClosed 停会话）
-            guard let self, !self.stopped, !self.suspended, !HGBackgroundPlayback.enabled,
-                  !self.pip.active, !self.pip.starting, !self.pip.detached else { return }
-            self.pausedOnResign = false
-            self.pauseForBackground()
-            // 另一会话正活跃（远程命令归它）时不交还全局音频，别把它的声音/锁屏卡一起掐掉
-            if self.isRemoteOwner || Self.remoteOwner == nil { HGAudioSession.releaseForBackground() }
-        }
-        pip.onUnavailable = pipFallback
-        pip.onBackgroundClose = pipFallback
-        pip.onRestorePaused = { [weak self] in
-            guard let self, !self.stopped else { return }
-            self.isPlaying = false
-            self.userPaused = true
-            self.clock.userToggle(self.position, playing: false, rate: Double(self.effectiveRate))
-        }
-        pip.onDetachedClosed = { [weak self] in
-            // 主界面关掉小窗 / 小窗没开起来：真正停掉会话，绝不留「没画面只剩声音」
-            guard let self, !self.stopped else { return }
-            self.stop()
-        }
-        pip.onRestoreRequest = { [weak self] in
-            guard let self, !self.stopped else { return false }
-            if self.feedMode {
-                HGRootRouter.shared.go(.feed)
-            } else if HGRootRouter.shared.player == nil {
-                HGRootRouter.shared.player = self.request   // 同 id 拿回同一会话，进度 / 集数都在会话里
-            }
-            return true
-        }
-        pip.onRestore = { [weak self] in
-            // 进窗前在放就续播：userPaused 可能被入口退后台暂停误置，不能 latch 住回全屏。
-            // 用户真在小窗/锁屏暂停过时 userPausedInPiP=true，仍不误续播
-            guard let self, !self.stopped, !self.suspended, !self.pip.userPausedInPiP,
-                  self.pip.wasPlayingBeforePiP || !self.userPaused else { return }
-            self.userPaused = false
-            self.pausedOnResign = false
-            self.claimRemoteCommands()   // 小窗恢复播放的会话重新成为远程命令/音频的唯一主人
-            HGAudioSession.activate()
-            self.player.playImmediately(atRate: self.effectiveRate)
-            self.isPlaying = true
-            self.clock.userToggle(self.position, playing: true, rate: Double(self.effectiveRate))
-        }
         addTimeObserver()
-        // 建会话不抢远程命令/音频：预热会话 init 时 suspended 还是 false，
-        // 在这里挂会把当前会话的锁屏按键清掉。成为当前会话时（start/resume/用户点播）再 claim
+        HGAudioSession.activate()
+        // 预热中的（挂起）不抢锁屏 / 耳机按键，转正时 resumeIfSuspended 再挂
+        if !suspended { setupRemoteCommands() }
         // scenePhase 在 fullScreenCover 里偶尔不回调：UIKit 通知兜底
         let nc = NotificationCenter.default
         if bgObserver == nil {
             bgObserver = nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, !self.stopped else { return }
-                    // 只有当前/活跃会话（或自己的小窗）处理进后台；挂起/旧会话不抢 PiP、不交还别人的音频
-                    let mine = self.isRemoteOwner || self.pip.active || self.pip.starting || self.pip.detached
-                    if mine, !self.suspended { self.pip.didEnterBackground() }
-                    guard !HGBackgroundPlayback.enabled, !self.pip.keepsPlaybackOnExit else { return }
+                    guard let self, !HGBackgroundPlayback.enabled, !self.pip.active, !self.pip.starting else { return }
                     self.pausedOnResign = false
-                    if self.isRemoteOwner {
-                        self.pauseForBackground()
-                        HGAudioSession.releaseForBackground()
-                    } else if !self.suspended {
-                        self.player.pause(); self.isPlaying = false   // 只停自己，不动全局音频/锁屏卡
-                    }
+                    self.pauseForBackground()
+                    HGAudioSession.releaseForBackground()
                 }
             }
         }
@@ -393,56 +334,43 @@ final class HGPlaybackSession {
         if resignObserver == nil {
             resignObserver = nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, !self.stopped, !HGBackgroundPlayback.enabled, !self.pip.keepsPlaybackOnExit,
+                    guard let self, !HGBackgroundPlayback.enabled, !self.pip.active, !self.pip.starting,
                           !self.suspended else { return }
                     if self.player.timeControlStatus != .paused {
                         self.player.pause()
-                        self.pausedOnResign = self.isRemoteOwner   // 非主人会话回来不许自己续播抢声
+                        self.pausedOnResign = true
                     }
+                    // 退出就关：上滑那一刻就交还音频会话、撤掉「正在播放」，
+                    // 系统不会再把它当后台音频，灵动岛不闪播放标志
                     self.player.rate = 0
-                    // 退出就关只对当前会话做：交还音频会话、撤掉「正在播放」，
-                    // 系统不会再把它当后台音频，灵动岛不闪播放标志。旧会话不许清掉当前会话的
-                    if self.isRemoteOwner {
-                        MPNowPlayingInfoCenter.default().playbackState = .stopped
-                        HGAudioSession.releaseForBackground()
-                    }
+                    MPNowPlayingInfoCenter.default().playbackState = .stopped
+                    HGAudioSession.releaseForBackground()
                 }
             }
         }
         if activeObserver == nil {
             activeObserver = nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, !self.stopped else { return }
-                    // 当前会话或小窗会话重新拿音频会话/续播；挂起和旧会话不许被前台通知唤醒。
-                    // 小窗会话可能已被别的会话抢走远程主人身份，不能因此回前台不续播
-                    guard !self.suspended, self.isRemoteOwner || self.pip.active || self.pip.detached
-                    else { self.pausedOnResign = false; return }
-                    if self.pip.active || self.pip.detached { self.claimRemoteCommands() }
-                    HGAudioSession.activate()
+                    guard let self else { return }
+                    // 拉了控制中心 / 通知又回来：重新拿音频会话
+                    if !self.suspended { HGAudioSession.activate() }
                     guard self.pausedOnResign else { return }
                     self.pausedOnResign = false
-                    // 只是拉了控制中心 / 来了通知横幅又回来：接着放（用户暂停过的不续）
-                    if self.isPlaying, !self.userPaused { self.player.playImmediately(atRate: self.effectiveRate) }
+                    // 只是拉了控制中心 / 来了通知横幅又回来：接着放
+                    if !self.suspended, self.isPlaying { self.player.playImmediately(atRate: self.effectiveRate) }
                 }
             }
         }
         if fgObserver == nil {
-            fgObserver = nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self, !self.stopped else { return }
-                    if self.pip.active || self.pip.starting || self.pip.detached { self.pip.didEnterForeground() }
-                    if !self.suspended, self.isRemoteOwner { HGAudioSession.activate() }
-                }
+            fgObserver = nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { HGAudioSession.activate() }
             }
         }
     }
 
-    /// 当前集（安全版）：空集/下标越界回 nil，内部逻辑一律用它判空
-    var currentEpisode: HGEpisode? { episodes.indices.contains(index) ? episodes[index] : nil }
-    func episode(at i: Int) -> HGEpisode? { episodes.indices.contains(i) ? episodes[i] : nil }
-    /// 界面展示用：越界退回占位集（vid 空）不崩；播放/记录路径不要用它当真集
-    var episode: HGEpisode { currentEpisode ?? HGEpisode(vid: "", number: max(1, index + 1)) }
-    var title: String { "\(series.series_title) · 第 \(episode.number) 集" }
+    var episode: HGEpisode { episodes[index] }
+    var title: String { external != nil && episodes.count == 1 ? series.series_title : "\(series.series_title) · \(episodeName)" }
+    var episodeName: String { external?.names[index] ?? "第 \(episode.number) 集" }
     var hasNext: Bool { index + 1 < episodes.count }
     var rate: Float { library.rate }
     var effectiveRate: Float { boosting || lockedBoost ? 2 : library.rate }
@@ -454,24 +382,9 @@ final class HGPlaybackSession {
     private var pendingStop: Task<Void, Never>?
     private var playingBeforeHide = false
 
-    /// 滑动返回主界面自动进小窗继续播。开关关 / 用户已暂停 / 不支持时返回 false，照常返回暂停
-    @discardableResult
-    func beginSwipeBackPiP() -> Bool {
-        guard !stopped, !userPaused, !sleepHold, failed == nil else { return false }
-        return pip.beginDetached()
-    }
-
     /// 播放页消失：可能只是横竖屏切换时重建（马上又出现），先停声音，0.6 秒内没回来才真正停掉
     func hide() {
         playingBeforeHide = isPlaying
-        // 小窗开着 / 正在开 / 已 detached 到主界面：不暂停、不排 stop、不交还专辑架。
-        // 之前这里无条件 pause + 0.6 秒后 stop，正是「小窗消失、声音还在 / 播放被掐」的一条路径；
-        // 画面层挪进窗口 keeper 保活，关小窗时 onDetachedClosed 才真正 stop
-        if pip.active || pip.starting || pip.detached {
-            pip.installKeeperIfNeeded()
-            pendingStop?.cancel(); pendingStop = nil
-            return
-        }
         // 要交还专辑架的：不暂停（停一下再接着放会顿、会回退一截），盒面先别自己起播，等 0.6 秒后接手这台
         if returnsToShelf && !pip.active && !pip.starting {
             HGShelfPreview.shared.awaitingReturn = true
@@ -500,13 +413,11 @@ final class HGPlaybackSession {
             p.cancel(); pendingStop = nil
             HGShelfPreview.shared.awaitingReturn = false
             HGTrace.log("player 重新出现 ep\(index + 1) pos=\(Int(position))，接着放")
-            claimRemoteCommands()
-            if playingBeforeHide, !userPaused, !suspended { player.playImmediately(atRate: effectiveRate); isPlaying = true }
+            if playingBeforeHide { player.playImmediately(atRate: effectiveRate); isPlaying = true }
             return
         }
         if started, !stopped, player.currentItem != nil {
             HGTrace.log("player 已在放 ep\(index + 1) pos=\(Int(position))，不重载")
-            claimRemoteCommands()   // 重新成为当前会话：远程命令拿回来（挂起时 claim 内部会挡）
             return
         }
         // 第二次 start（推荐页切 tab 回来）：从停下的位置接着放
@@ -515,14 +426,13 @@ final class HGPlaybackSession {
         stopped = false
         if started { attachObservers(); watchAwake() }   // stop() 已作废常亮观察器，重新开始时要重挂
         started = true
-        claimRemoteCommands()   // 预热会话 start 前已被 suspend，claim 会挡掉，不抢当前会话按键
         load(index, at: resumeAt)
         guard series.source == .hongguo else { return }
         let sid = series.series_id
         Task { [weak self] in self?.stats = try? await HGAPI.stats(series: sid) }
     }
 
-    var episodeStat: HGEpisodeStat? { guard let ep = currentEpisode else { return nil }; return stats?.episodes.first { $0.vid == ep.vid } }
+    var episodeStat: HGEpisodeStat? { stats?.episodes.first { $0.vid == episode.vid } }
 
     /// 拖动进度时的预览画面（DouDuo 同款：节流 0.15 秒取一帧）。本地明文文件，取帧很快。
     func requestPreview(_ t: Double) {
@@ -551,47 +461,14 @@ final class HGPlaybackSession {
 
     func go(to i: Int) {
         guard episodes.indices.contains(i), i != index else { return }
-        if !autoAdvanceArmed { autoAdvancePending = false }   // 手动选集不继承片尾自动跳集
-        claimRemoteCommands()   // 用户在这个会话里选集 = 它是当前会话
+        external?.stopped(index, position: position)   // 先报停再存：反过来 NAS 会在停止后又收到一条进度
         save(force: true)
         lockedBoost = false
         sleepHold = false
         load(i, at: 0)
     }
-    /// 片尾自动切集进行中：下一集锁定/取源失败时继续往后找可播的，不把小窗掐掉
-    private var autoAdvancePending = false
-    private var autoAdvanceArmed = false
-    func next(auto: Bool = false) {
-        guard hasNext else { return }
-        autoAdvancePending = auto
-        autoAdvanceArmed = auto
-        go(to: index + 1)
-        autoAdvanceArmed = false
-    }
+    func next() { if hasNext { go(to: index + 1) } }
     func previous() { if index > 0 { go(to: index - 1) } }
-
-    /// 本季最后一集播完接下一季第 1 集：同一会话换剧集表，播放器/画面层/PiP 不变。
-    /// 旧做法是 stop 旧会话建新会话，stop 里的 pip.teardown 直接把小窗停掉（本季播完小窗消失）。
-    /// 新季首集锁定/取源失败走 autoAdvancePending 继续往后找，不掐窗
-    @discardableResult
-    func continueNextSeason(series newSeries: HGSeries, episodes newEpisodes: [HGEpisode]) -> Bool {
-        guard !stopped, !newEpisodes.isEmpty else { return false }
-        save(force: true, finished: true)
-        for s in [standby, prevSlot].compactMap({ $0 }) { s.player.pause(); s.player.replaceCurrentItem(with: nil) }
-        standby = nil; prevSlot = nil
-        posters = [:]; ambientSeeds = [:]; stats = nil
-        lockedBoost = false; sleepHold = false; returnsToShelf = false
-        series = newSeries; episodes = newEpisodes
-        let r = HGPlayerRequest(series: newSeries, episodes: newEpisodes, index: 0, startAt: 0)
-        if let requestID, Self.live[requestID] === self { Self.live[requestID] = nil }
-        request = r
-        if !feedMode { requestID = r.id; Self.live[r.id] = self }
-        claimRemoteCommands()
-        autoAdvancePending = true
-        HGTrace.log("player 同会话接下一季 \(newSeries.series_id) pip=\(pip.active || pip.starting || pip.detached)")
-        load(0, at: 0)
-        return true
-    }
 
     /// 定时关闭触发后按住不放：片源加载完也不自动起播；用户自己点播放 / 换集才解除
     private var sleepHold = false
@@ -612,8 +489,6 @@ final class HGPlaybackSession {
     }
 
     func togglePlay() {
-        guard !stopped, !suspended else { return }   // 挂起会话不许被任何路径点播唤醒
-        claimRemoteCommands()   // 用户点播/暂停的会话成为远程命令主人（挂起会话 claim 被挡）
         sleepHold = false
         if player.timeControlStatus == .paused { player.playImmediately(atRate: effectiveRate) } else { player.pause() }
         isPlaying = player.timeControlStatus != .paused
@@ -645,49 +520,27 @@ final class HGPlaybackSession {
 
     func retry() { sleepHold = false; load(index, at: position) }
 
-    /// 换清晰度任务/代次：切集、重试、停止、再换档都会作废旧任务，
-    /// 旧任务回来不许按旧集/旧暂停状态重载当前集（串集）
-    private var qualityTask: Task<Void, Never>?
-    private var qualityGen = 0
-
-    /// 换清晰度：记住设置，当前这集从原进度按新档位重新加载；预备好的下一集 / 上一集也作废重备。
-    /// 暂停中换档重载完仍暂停，不误续播
+    /// 换清晰度：记住设置，当前这集从原进度按新档位重新加载；预备好的下一集 / 上一集也作废重备
     func setQuality(_ q: HGQuality) {
         let old = HGQuality.current
         HGQuality.current = q
-        guard q != old, let ep = currentEpisode else { return }
-        let vid = ep.vid, epIndex = index, at = position
-        HGTrace.log("quality \(old.title) → \(q.title) ep\(epIndex + 1) at=\(Int(at)) 当前 \(playingTier)P")
+        guard q != old else { return }
+        let vid = episode.vid, at = position, wasPlaying = isPlaying || !userPaused
+        HGTrace.log("quality \(old.title) → \(q.title) ep\(index + 1) at=\(Int(at)) 当前 \(playingTier)P")
         // 新档位跟现在放的一样（比如这集没有低档、本来就是往上取的那档）：不用重下
         if let info = HGMediaCache.tierInfo(vid), info.wanted(q) == info.chosen, playingTier == info.chosen {
             HGTrace.log("quality 本集只有 \(info.tiers.map { "\($0)P" })，\(q.title) 仍放 \(info.chosen)P，不用重下"); return
         }
-        qualityTask?.cancel()
-        qualityGen += 1
-        let gen = qualityGen
-        qualityTask = Task { [weak self] in
-            // 每一步 await 回来都校验：代次没变、没取消、还停在同一集同一 vid、会话没停
-            @MainActor func stillValid(_ session: HGPlaybackSession) -> Bool {
-                gen == session.qualityGen && !Task.isCancelled && !session.stopped
-                    && session.index == epIndex && session.currentEpisode?.vid == vid
-            }
-            guard let self, stillValid(self) else { return }
+        Task { [weak self] in
+            guard let self else { HGTrace.log("quality 会话已释放"); return }
             HGTrace.log("quality 作废缓存 \(vid)")
             guard await HGMediaCache.shared.invalidate(vid) else { HGTrace.log("quality 投屏中，这集不换"); return }   // 正在投屏的那集不换
-            guard stillValid(self) else { HGTrace.log("quality 已切集/作废，旧任务不重载"); return }
-            HGTrace.log("quality 已作废，重新加载 ep\(epIndex + 1) at=\(Int(self.position))")
-            for slot in [self.standby, self.prevSlot].compactMap({ $0 }) {
-                _ = await HGMediaCache.shared.invalidate(slot.vid)
-                guard stillValid(self) else { return }   // standby 可能已是新集的，不许回收/清空
-                self.recycle(slot.player)
-            }
-            guard stillValid(self) else { return }
+            HGTrace.log("quality 已作废，重新加载 ep\(self.index + 1) at=\(Int(at))")
+            for s in [self.standby, self.prevSlot].compactMap({ $0 }) { _ = await HGMediaCache.shared.invalidate(s.vid); self.recycle(s.player) }
             self.standby = nil; self.prevSlot = nil
             self.posters[vid] = nil
-            // 暂停状态和进度都按回来这一刻的最新值：等待期间用户暂停了就不续播，播放中也不回退到旧进度
-            let shouldPlay = !self.userPaused && !self.sleepHold
-            self.load(epIndex, at: self.position, autoplay: shouldPlay, fromQuality: true)
-            if self.qualityGen == gen { self.qualityTask = nil }
+            self.load(self.index, at: at)
+            if !wasPlaying { self.userPaused = true }
         }
     }
 
@@ -698,14 +551,10 @@ final class HGPlaybackSession {
     }
 
     func suspend() {
-        // 小窗里不挂起：推荐页切 tab / 推详情 / 开全集都会走到这里，挂起会把小窗声音掐掉、窗也被系统收掉
-        guard !pip.active, !pip.starting, !pip.detached else { return }
         suspended = true
-        pip.setAutomaticStartSuspended(true)   // 挂起会话的控制器不许抢自动 PiP
         player.pause()
         isPlaying = false
         clock.userToggle(position, playing: false, rate: Double(effectiveRate))
-        teardownRemoteCommands()   // 挂起就撤远程命令：锁屏键不许唤醒挂起/旧会话（非主人时不动别人的）
     }
 
     /// 暂停的 AVPlayer 不会自己解第一帧：item 就绪后 preroll，滑过来直接是画面、马上能播
@@ -725,17 +574,12 @@ final class HGPlaybackSession {
     }
 
     func resumeIfSuspended() {
-        guard suspended, !stopped else { return }
+        guard suspended else { return }
         suspended = false
-        pip.setAutomaticStartSuspended(false)
-        claimRemoteCommands()   // 转正/回前台的会话重新成为远程命令唯一主人
+        sleepHold = false
+        setupRemoteCommands()   // 上一部 stop() 会清掉所有远程按键，前台这部重新挂上
         updateNowPlaying()
-        // 用户暂停过 / 定时关闭按住 / 加载失败 / 没片源：只解除挂起，不误续播
-        guard player.currentItem != nil, failed == nil, !userPaused, !sleepHold else {
-            isPlaying = false
-            clock.userToggle(position, playing: false, rate: Double(effectiveRate))
-            return
-        }
+        guard player.currentItem != nil, failed == nil else { return }
         switchT0 = CACurrentMediaTime(); switchArmed = position < 0.05
         player.playImmediately(atRate: effectiveRate)
         isPlaying = true
@@ -753,15 +597,16 @@ final class HGPlaybackSession {
 
     func stop() {
         pendingStop?.cancel(); pendingStop = nil
-        qualityTask?.cancel(); qualityTask = nil; qualityGen += 1
         stopped = true
-        pip.teardown()   // 会话结束不留孤儿小窗 / 孤儿声音（detached 关窗走 onDetachedClosed 到这里）
         onSeriesEnd = nil
         if let requestID { Self.live[requestID] = nil }
         HGTrace.log("player stop ep\(index + 1) pos=\(Int(position))")
         awakeObs?.invalidate(); awakeObs = nil
         HGScreenAwake.set(awakeKey, false)
+        externalObs2?.invalidate(); externalObs2 = nil
+        external?.stopped(index, position: position)
         save(force: true)
+        external?.onClose?()
         loadTask?.cancel(); danmakuTask?.cancel(); aheadTask?.cancel()
         primeObs?.invalidate(); primeObs = nil
         let handsBack = returnsToShelf && !pip.active && !pip.starting && player.currentItem != nil
@@ -771,11 +616,11 @@ final class HGPlaybackSession {
         if feedMode { player.replaceCurrentItem(with: nil) }
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         timeObserver = nil
-        if returnsToShelf, !pip.active, !pip.starting, let ep = currentEpisode, let item = player.currentItem,
+        if returnsToShelf, !pip.active, !pip.starting, let item = player.currentItem,
            let out = videoOutput, let asset = item.asset as? AVURLAsset {
             returnsToShelf = false
             HGShelfPreview.shared.adopt(seriesID: series.id,
-                                        HGPlayerHandoff(vid: ep.vid, player: player, item: item, output: out,
+                                        HGPlayerHandoff(vid: episode.vid, player: player, item: item, output: out,
                                                         asset: asset, loader: streamLoader))
         } else if handsBack {
             // 本该交还却没交成：别让它在后台继续出声
@@ -786,25 +631,24 @@ final class HGPlaybackSession {
         stallObserver = nil; stallTask?.cancel(); stallTask = nil
         for o in [bgObserver, resignObserver, activeObserver, fgObserver].compactMap({ $0 }) { NotificationCenter.default.removeObserver(o) }
         bgObserver = nil; resignObserver = nil; activeObserver = nil; fgObserver = nil
-        // 只撤自己的：旧会话 stop 不许清掉当前会话的远程按键/锁屏卡（挂起会话若是主人也一样撤）
-        teardownRemoteCommands()
+        if !suspended {
+            remoteArmed = false
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            let c = MPRemoteCommandCenter.shared()
+            [c.playCommand, c.pauseCommand, c.togglePlayPauseCommand, c.nextTrackCommand, c.previousTrackCommand, c.changePlaybackPositionCommand]
+                .forEach { $0.removeTarget(nil) }
+        }
     }
 
     // MARK: 加载
 
     private var switchT0: CFTimeInterval = 0
     private var switchArmed = false
-    private func load(_ i: Int, at offset: Double, autoplay: Bool = true, fromQuality: Bool = false) {
-        guard episodes.indices.contains(i) else {
-            // 空集/负数/超界/刷新变少：不崩、不串到别的集，明确失败
-            status = nil; failed = "暂无可播放的集数"; isPlaying = false; player.pause()
-            return
-        }
-        if !fromQuality { qualityTask?.cancel(); qualityTask = nil; qualityGen += 1 }   // 切集作废待回来的换档任务
+    private func load(_ i: Int, at offset: Double) {
         switchT0 = CACurrentMediaTime()
         loadTask?.cancel()
         let from = index
-        index = i; failed = nil; userPaused = !autoplay   // 暂停中换档重载：activate 看到 userPaused 就不续播
+        index = i; failed = nil; userPaused = false
         position = 0; duration = 0; danmaku = []; danmakuNotice = nil; frameReady = false
         aheadTask?.cancel()
         clock = DYDanmakuClock()
@@ -848,20 +692,18 @@ final class HGPlaybackSession {
                 self.status = "正在加载…"
             }
         }
-        // 小窗开着不先暂停、不拆 item（拆了小窗消失）；留上一集最后一帧，
-        // 片源到了 activate 里直接换 item 起播，画面层/小窗不变
-        let inPiP = pip.active || pip.starting || pip.detached
-        if !inPiP { player.pause(); player.replaceCurrentItem(with: nil) }
+        // 小窗开着不先暂停（暂停那一下小窗会亮播放键）；片源到了 activate 里直接起播
+        if !(pip.active || pip.starting) { player.pause() }
+        player.replaceCurrentItem(with: nil)
         setDisplayReady(false, for: player)
         if episodes[i].locked == true {
             status = nil; failed = "本集在来源平台需要解锁，暂不能播放"
-            if autoAdvancePending, hasNext { next(auto: true) }
-            else if feedMode && !sleepHold && !userPaused && !inPiP { onFeedEnd?() }   // 小窗中翻下一部换会话会停窗，停在当前集
-            else { autoAdvancePending = false; isPlaying = false; player.pause() }
+            if feedMode && !sleepHold { onFeedEnd?() }
             return
         }
         startAtForDanmaku = offset
         loadDanmaku(vid)
+        if external != nil { loadExternal(i, at: offset, attempt: 0); return }
         loadTask = Task { [weak self] in
             do {
                 // 边下边播：文件头一到就开播（HGStream.swift）；整集已在缓存就直接放本地文件
@@ -891,13 +733,77 @@ final class HGPlaybackSession {
                 guard let self, !Task.isCancelled, self.index == i else { return }
                 self.status = nil
                 self.failed = error.localizedDescription
-                // 片尾自动切集取源失败：继续往后找可播集，不掐小窗；没有了就停
-                if self.autoAdvancePending, self.hasNext { self.next(auto: true) }
-                // 推荐流：放不了的（只有 ByteVC2、要解锁、取源失败）直接跳下一部，不停在报错页；暂停中不跳
-                else if self.feedMode && !self.sleepHold && !self.userPaused && !self.pip.active && !self.pip.starting && !self.pip.detached { self.onFeedEnd?() }
-                else { self.autoAdvancePending = false; self.isPlaying = false; self.player.pause() }
+                // 推荐流：放不了的（只有 ByteVC2、要解锁、取源失败）直接跳下一部，不停在报错页
+                if self.feedMode && !self.sleepHold { self.onFeedEnd?() }
             }
         }
+    }
+
+    // MARK: 我的片源
+
+    /// 放不了就换下一个办法（NAS 重转 / 换线路），都不行才报错
+    private func loadExternal(_ i: Int, at offset: Double, attempt: Int) {
+        guard let external else { return }
+        loadTask?.cancel()
+        externalObs2?.invalidate(); externalObs2 = nil
+        subtitles = nil; audios = nil; subtitle = nil; audio = nil
+        status = "正在加载…"
+        loadTask = Task { [weak self] in
+            let url: URL
+            do { url = try await external.resolve(i, attempt: attempt) } catch {
+                guard let self, !Task.isCancelled, self.index == i else { return }
+                self.status = nil; self.failed = error.localizedDescription; return
+            }
+            guard let self, !Task.isCancelled, self.index == i, !self.stopped else { return }
+            self.player.automaticallyWaitsToMinimizeStalling = true
+            self.attach(AVURLAsset(url: url), offset: offset)
+            guard let item = self.player.currentItem else { return }
+            self.status = "正在加载…"
+            self.externalObs2 = item.observe(\.status, options: [.initial, .new]) { [weak self] it, _ in
+                Task { @MainActor in
+                    guard let self, self.player.currentItem === it else { return }
+                    if it.status == .readyToPlay {
+                        self.loadTask?.cancel()
+                        if self.status == "正在加载…" { self.status = nil }
+                        external.started(i, at: offset)
+                        await self.loadTracks(it)
+                    } else if it.status == .failed { self.externalFailed(i, offset, attempt, it.error) }
+                }
+            }
+            try? await Task.sleep(for: .seconds(25))
+            guard !Task.isCancelled, self.player.currentItem === item, item.status == .unknown else { return }
+            self.externalFailed(i, offset, attempt, nil)
+        }
+    }
+
+    private func externalFailed(_ i: Int, _ offset: Double, _ attempt: Int, _ error: Error?) {
+        guard let external, index == i, !stopped else { return }
+        let at = position > 1 ? position : offset
+        HGTrace.log("source ep\(i + 1) 第 \(attempt + 1) 次放不了 \(error?.localizedDescription ?? "超时")")
+        externalObs2?.invalidate(); externalObs2 = nil
+        player.pause(); player.replaceCurrentItem(with: nil)
+        isPlaying = false
+        if external.canRetry(i, attempt: attempt, timedOut: error == nil) { loadExternal(i, at: at, attempt: attempt + 1); return }
+        position = at   // 点「重试」从这里接着放
+        status = nil
+        failed = error.map { "放不出来：\($0.localizedDescription)" } ?? "连接超时，这个地址现在没有响应"
+    }
+
+    private func loadTracks(_ item: AVPlayerItem) async {
+        let s = try? await item.asset.loadMediaSelectionGroup(for: .legible)
+        let a = try? await item.asset.loadMediaSelectionGroup(for: .audible)
+        guard player.currentItem === item else { return }
+        subtitles = s; audios = a
+        subtitle = s.flatMap { item.currentMediaSelection.selectedMediaOption(in: $0) }
+        audio = a.flatMap { item.currentMediaSelection.selectedMediaOption(in: $0) }
+    }
+    func pickSubtitle(_ o: AVMediaSelectionOption?) {
+        guard let subtitles else { return }
+        player.currentItem?.select(o, in: subtitles); subtitle = o
+    }
+    func pickAudio(_ o: AVMediaSelectionOption) {
+        guard let audios else { return }
+        player.currentItem?.select(o, in: audios); audio = o
     }
 
     /// 把预备好的播放器转正：旧的当前集变成 previous（停在原画面），更早的 previous 回收
@@ -994,7 +900,7 @@ final class HGPlaybackSession {
     /// 边下边播后：海报只要下一集的文件头 + 第一帧那点数据就能出，不等整集；一集下完再下下一集，不跟正在看的抢带宽
     private func prefetchAhead(from i: Int) {
         aheadTask?.cancel()
-        guard !feedMode, episodes.indices.contains(i) else { return }
+        guard !feedMode, external == nil else { return }
         let vids = episodes.dropFirst(i + 1).prefix(Self.aheadCount).filter { $0.locked != true }.map(\.vid)
         let keep = Set([episodes[i].vid] + vids)
         posters = posters.filter { keep.contains($0.key) }
@@ -1040,7 +946,7 @@ final class HGPlaybackSession {
     private func loadDanmaku(_ vid: String) {
         danmakuTask?.cancel()
         danmakuVid = vid
-        guard series.source == .hongguo else { danmakuNotice = "该来源没有弹幕"; return }
+        guard series.source == .hongguo else { danmakuNotice = external == nil ? "该来源没有弹幕" : nil; return }
         let sid = series.series_id
         danmakuTask = Task { [weak self] in
             // 时长：先等播放器给出（最多 8 秒），拿不到按 1 小时
@@ -1076,36 +982,20 @@ final class HGPlaybackSession {
 
     /// 让 item 成为当前集开始放（新装的或预备好转正的都走这里）
     private func activate(item: AVPlayerItem, output out: AVPlayerItemVideoOutput, asset: AVURLAsset, offset: Double) {
-        autoAdvancePending = false
         videoOutput = out
-        if let ep = currentEpisode { refreshTier(ep.vid) }
+        refreshTier(episode.vid)
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if HGSleepTimer.shared.episodeEnded() { self.stopAtEpisodeEnd(); return }
-                // 自动播放下一集（默认开，所有页面含画中画）：同一会话切下一集，
-                // 播放器/画面层不变，小窗不消失。手动暂停/挂起/已停不自动续
-                let inPiP = self.pip.active || self.pip.starting || self.pip.detached
-                if HGAutoNextEpisode.enabled, !self.userPaused, !self.suspended, !self.stopped {
-                    if self.hasNext { self.next(auto: true); return }
-                    // 本季最后一集、没有下一集：完整页接下一季（同会话换集，小窗不消失；
-                    // 查不到/没有下一季时播放页只提示，小窗停在最后一帧等用户关/回全屏，不收窗）。
-                    // 推荐页小窗中不翻下一部（翻页换会话会停小窗），同样停在最后一帧；
-                    // 推荐页非小窗照常翻下一部
+                if self.feedMode { self.isPlaying = false; self.onFeedEnd?(); return }
+                if self.hasNext { self.next() } else {
                     self.save(force: true, finished: true); self.isPlaying = false
-                    self.player.pause()
-                    if self.feedMode {
-                        if !inPiP { self.onFeedEnd?() }
-                    } else {
-                        self.onSeriesEnd?()
-                    }
-                    return
+                    // 小窗里片尾不自动暂停（DYPictureInPicture），没有下一集就自己停在最后一帧
+                    if self.pip.active || self.pip.starting { self.player.pause() }
+                    self.onSeriesEnd?()
                 }
-                // 开关关 / 手动暂停 / 挂起：停在最后一帧，不自动下一集、不接下一季、不翻推荐；
-                // 小窗保留（actionAtItemEnd=.none，不暂停系统会亮大播放键，这里明确暂停）
-                self.save(force: true, finished: true); self.isPlaying = false
-                self.player.pause()
             }
         }
         watchStall(item)
@@ -1135,20 +1025,19 @@ final class HGPlaybackSession {
             player.seek(to: CMTime(seconds: offset, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         }
         status = nil
-        if !suspended && (sleepHold || userPaused) {
-            // 定时关闭按住 / 暂停中换清晰度重载：装好停在原进度，不误续播
+        if !suspended && sleepHold {
             player.pause()
             isPlaying = false
             userPaused = true
-            clock.seek(offset, playing: false, rate: Double(effectiveRate))
+            clock.begin(offset, playing: false, rate: Double(effectiveRate))
         } else if suspended {
             isPlaying = false
-            clock.seek(offset, playing: false, rate: Double(effectiveRate))
+            clock.begin(offset, playing: false, rate: Double(effectiveRate))
             prime(item)
         } else {
             player.playImmediately(atRate: effectiveRate)
             isPlaying = true
-            clock.seek(offset, playing: true, rate: Double(effectiveRate))
+            clock.begin(offset, playing: true, rate: Double(effectiveRate))
         }
         save(force: true)
         updateNowPlaying()
@@ -1236,61 +1125,35 @@ final class HGPlaybackSession {
         if let d = player.currentItem?.duration.seconds, d.isFinite, d > 0 { duration = d }
         isPlaying = player.timeControlStatus != .paused
         clock.sync(t, playing: isPlaying, rate: Double(player.rate > 0 ? player.rate : effectiveRate))
+        // 久看提醒只算真的在看的时间：退到后台听书不算，小窗算
+        if player.timeControlStatus == .playing, !suspended, pip.active || UIApplication.shared.applicationState == .active {
+            HGWatchCare.shared.watching()
+        }
         save(force: false)
         if Int(t * 4) % 4 == 0 { updateNowPlaying() }
     }
 
     private func save(force: Bool, finished: Bool = false) {
-        guard !feedMode, let ep = currentEpisode else { return }
+        guard !feedMode else { return }
         guard force || Date().timeIntervalSince(lastSaved) > 5 else { return }
         lastSaved = Date()
+        if let external {
+            // 还没放出来时位置是 0，记下去会冲掉原来的进度
+            guard let item = player.currentItem, item.status == .readyToPlay, position > 0 else { return }
+            external.progress(index, position: finished ? duration : position, duration: duration, paused: !isPlaying)
+            return
+        }
         let pos = finished ? 0 : (duration > 0 && position > duration - 2 ? 0 : position)
         library.record(series, episode: index, position: pos)
         if finished || (duration > 0 && position >= duration * 0.9) { library.markWatched(series.id, episode: index) }
-        library.reportCloud(series, vid: ep.vid, episode: index, position: pos, force: force)
+        library.reportCloud(series, vid: episode.vid, episode: index, position: pos, force: force)
     }
 
     // MARK: 锁屏 / 控制中心
 
     private var remoteArmed = false
-    /// 远程命令/锁屏卡的唯一主人：只有当前/活跃会话能注册。
-    /// 预热、挂起、旧会话不许清掉或抢走当前会话的按键，锁屏键也只唤醒主人
-    private static weak var remoteOwner: HGPlaybackSession?
-    private var isRemoteOwner: Bool { Self.remoteOwner === self }
-
-    /// 成为当前会话时调用（start 转正 / resume / 用户点播选集 / 小窗恢复）。
-    /// 挂起或已停止的会话直接挡掉，预热会话因此抢不到
-    private func claimRemoteCommands() {
-        guard !suspended, !stopped else { return }
-        if isRemoteOwner, remoteArmed { HGAudioSession.activate(); return }   // 已是主人不重复注册（远程 handler 里也会走到这）
-        if let owner = Self.remoteOwner, owner !== self { owner.remoteArmed = false }
-        Self.remoteOwner = self
-        HGAudioSession.activate()
-        setupRemoteCommands()
-    }
-
-    /// 撤掉自己的远程命令（suspend/stop 时）：非主人只清自己的标记，
-    /// 不动当前会话的按键和锁屏卡
-    private func teardownRemoteCommands() {
-        remoteArmed = false
-        guard isRemoteOwner else { return }
-        Self.remoteOwner = nil
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-        MPNowPlayingInfoCenter.default().playbackState = .stopped
-        let c = MPRemoteCommandCenter.shared()
-        let all = [c.playCommand, c.pauseCommand, c.togglePlayPauseCommand, c.nextTrackCommand, c.previousTrackCommand, c.changePlaybackPositionCommand]
-        all.forEach { $0.removeTarget(nil); $0.isEnabled = false }
-    }
-
-    /// 远程命令处理统一校验：只有主人且未挂起/未停止才执行，旧 handler 残留也唤不醒旧会话
-    private func remoteAction(_ body: () -> Void) -> MPRemoteCommandHandlerStatus {
-        guard isRemoteOwner, !suspended, !stopped else { return .commandFailed }
-        body()
-        return .success
-    }
 
     private func setupRemoteCommands() {
-        guard isRemoteOwner, !suspended, !stopped else { remoteArmed = false; return }
         let c = MPRemoteCommandCenter.shared()
         let all = [c.playCommand, c.pauseCommand, c.togglePlayPauseCommand, c.nextTrackCommand, c.previousTrackCommand, c.changePlaybackPositionCommand]
         all.forEach { $0.removeTarget(nil) }
@@ -1301,46 +1164,30 @@ final class HGPlaybackSession {
         }
         all.forEach { $0.isEnabled = true }
         remoteArmed = true
-        c.playCommand.addTarget { [weak self] _ in
-            MainActor.assumeIsolated { self?.remoteAction { if self?.player.timeControlStatus == .paused { self?.togglePlay() } } ?? .commandFailed }
-        }
-        c.pauseCommand.addTarget { [weak self] _ in
-            MainActor.assumeIsolated { self?.remoteAction { if self?.player.timeControlStatus != .paused { self?.togglePlay() } } ?? .commandFailed }
-        }
-        c.togglePlayPauseCommand.addTarget { [weak self] _ in
-            MainActor.assumeIsolated { self?.remoteAction { self?.togglePlay() } ?? .commandFailed }
-        }
+        c.playCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { if self?.player.timeControlStatus == .paused { self?.togglePlay() } }; return .success }
+        c.pauseCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { if self?.player.timeControlStatus != .paused { self?.togglePlay() } }; return .success }
+        c.togglePlayPauseCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.togglePlay() }; return .success }
         c.nextTrackCommand.addTarget { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.remoteAction { if self?.feedMode == true { self?.onFeedEnd?() } else { self?.next() } } ?? .commandFailed
-            }
+            MainActor.assumeIsolated { if self?.feedMode == true { self?.onFeedEnd?() } else { self?.next() } }; return .success
         }
-        c.previousTrackCommand.addTarget { [weak self] _ in
-            MainActor.assumeIsolated { self?.remoteAction { self?.previous() } ?? .commandFailed }
-        }
+        c.previousTrackCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.previous() }; return .success }
         c.changePlaybackPositionCommand.addTarget { [weak self] e in
             guard let e = e as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-            return MainActor.assumeIsolated { self?.remoteAction { self?.seek(to: e.positionTime) } ?? .commandFailed }
+            MainActor.assumeIsolated { self?.seek(to: e.positionTime) }
+            return .success
         }
     }
 
     private func updateNowPlaying() {
-        guard !suspended, !stopped else { return }   // 预热/挂起/已停的别改锁屏信息
-        // 没主人时活跃会话可接管（如详情会话停掉后回到原会话）；有主人时非主人绝不抢、不覆盖
-        if Self.remoteOwner == nil { claimRemoteCommands() }
-        guard isRemoteOwner else { return }
+        guard !suspended else { return }   // 预热中的别改锁屏信息
         guard HGNowPlaying.enabled else {
             if remoteArmed { setupRemoteCommands() }
             if MPNowPlayingInfoCenter.default().nowPlayingInfo != nil { MPNowPlayingInfoCenter.default().nowPlayingInfo = nil }
             return
         }
-        guard let ep = currentEpisode else {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-            return
-        }
         if !remoteArmed { setupRemoteCommands() }
         var info: [String: Any] = [
-            MPMediaItemPropertyTitle: "第 \(ep.number) 集",
+            MPMediaItemPropertyTitle: external != nil ? title : "第 \(episode.number) 集",
             MPMediaItemPropertyAlbumTitle: series.series_title,
             MPMediaItemPropertyArtist: series.series_title,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: position,
