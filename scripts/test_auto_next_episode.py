@@ -28,3 +28,4 @@ failed=[n for n,ok in checks if not ok]
 for n,ok in checks: print(('PASS' if ok else 'FAIL'),n)
 sys.exit(1 if failed else 0)
 # rerun 2027-01-01
+# rerun after cancel 2027-01-01 11:59 CST
