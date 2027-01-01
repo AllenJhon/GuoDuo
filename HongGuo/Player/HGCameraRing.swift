@@ -19,6 +19,7 @@ enum HGCameraCutout {
     /// 分不出是哪种，所以固定按大的取，圈里再垫一层底（见 HGCameraRing）；竖屏区域 144×82，胶囊 105.5×57（左右排，右边固定，
     /// 左边随时间文字宽窄差几个点，按 24 小时制的宽度取）
     @MainActor static func statusPill(in g: GeometryProxy) -> Hole? {
+        #if compiler(>=6.4)
         guard isInner(g.size), #available(iOS 27.1, *) else { return nil }
         for r in g.reservedRegions(kind: .occlusion) where r.isActive {
             let f = r.frame
@@ -29,11 +30,15 @@ enum HGCameraCutout {
             return Hole(frame: box, kind: .pill)
         }
         return nil
+        #else
+        return nil
+        #endif
     }
 
     /// 挖孔在 g 自己坐标系里的位置；没有就 nil
     @MainActor static func find(in g: GeometryProxy) -> Hole? {
         let bounds = CGRect(origin: .zero, size: g.size)
+        #if compiler(>=6.4)
         if #available(iOS 27.1, *) {
             // Duo 外屏：系统给出前摄挖孔（小圆，约 37pt）；同时给的整条状态栏竖带太大，跳过
             for r in g.reservedRegions(kind: .occlusion) where r.isActive {
@@ -43,6 +48,7 @@ enum HGCameraCutout {
                 }
             }
         }
+        #endif
         if DYDuoMetrics.isDuoHardware { return nil }
         guard let island = islandInWindow() else { return nil }
         let origin = g.frame(in: .global).origin
