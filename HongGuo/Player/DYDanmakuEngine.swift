@@ -283,7 +283,6 @@ final class DYDanmakuEngineView: UIView, DYDanmakuTappable {
 
     private func frame(of f: DYFlying) -> CGRect { CGRect(origin: f.layer.position, size: f.layer.bounds.size) }
 
-    }
 
     /// 时间自己退回去了：在飞的出场时刻跟着挪，位置原地接上
     private func rewind(from old: Double, to t: Double) {
