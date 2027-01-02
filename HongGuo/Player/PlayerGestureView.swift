@@ -52,9 +52,6 @@ struct PlayerGestureView: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
-    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
-        coordinator.restoreFrozen()
-    }
 
     func makeUIView(context: Context) -> UIView {
         let v = UIView()
@@ -116,6 +113,7 @@ struct PlayerGestureView: UIViewRepresentable {
     /// 按住 2 倍速 / 捏合时把外层分页停了：这一集放完自动换下一部，这一页整个被拆掉，
     /// 松手的回调再也收不到——拆的时候把外层滑动还回去，否则推荐页再也滑不动
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.restoreFrozen()
         coordinator.releaseFrozenScroll()
     }
 
