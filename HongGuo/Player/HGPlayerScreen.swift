@@ -1139,7 +1139,7 @@ struct HGPlayerScreen: View {
             }
             Text(session.series.series_title).font(.subheadline.weight(.semibold)).lineLimit(1)
             HStack(spacing: 8) {
-                Text(session.external != nil ? (session.episodes.count > 1 ? "\(session.episodeName) · 共 \(session.episodes.count) 集" : "我的片源") : feed == nil ? "第 \(ep.number) 集 · 共 \(session.episodes.count) 集" : "推荐 · 第 \(ep.number) 集 · 共 \(session.series.episode_count ?? session.episodes.count) 集")
+                Text(session.external != nil ? (session.episodes.count > 1 ? "\(session.episodeName) · 共 \(session.episodes.count) 集" : "我的片源") : feed == nil ? "第 \(ep.number)/\(session.episodes.count) 集" : "推荐 · 第 \(ep.number)/\(session.series.episode_count ?? session.episodes.count) 集")
                 if let plays = session.stats?.plays { Text("\(DDMedia.count(plays))次播放") }
             }
             .font(.subheadline).foregroundStyle(DDMedia.onMediaSecondary)
